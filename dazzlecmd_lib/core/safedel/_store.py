@@ -514,21 +514,29 @@ class TrashStore:
                 except OSError:
                     pass
 
-        # Copy-first: which items get the second copy, and is it too much?
+        # Copy-first: which items get the second copy. The limit is a budget,
+        # not a refusal (0.10.55): items are copied in order while they fit;
+        # an item that does not fit is still moved into the trash -- the move
+        # is the recoverable part -- just without the extra copy, and the
+        # warning names it. Before 0.10.55 the whole batch was refused.
         if plan.copy_first:
             for item in plan.items:
                 c = item.classification
-                if (item.action == "rename" and c.content_preservable
+                if not (item.action == "rename" and c.content_preservable
                         and c.file_type != FileType.UNKNOWN):
+                    continue
+                size = item.survey.get("bytes", 0)
+                if plan.copy_first_bytes + size <= plan.copy_first_max:
                     item.copy_first = True
-                    plan.copy_first_bytes += item.survey.get("bytes", 0)
-            if plan.copy_first_bytes > plan.copy_first_max:
-                plan.refusals.append(
-                    f"copy-first would copy "
-                    f"{format_bytes(plan.copy_first_bytes)}, over its limit "
-                    f"of {format_bytes(plan.copy_first_max)}. To stage "
-                    f"without the extra copy pass --yes no-copy-first; to "
-                    f"raise the limit pass --copy-first-max <size>")
+                    plan.copy_first_bytes += size
+                else:
+                    plan.warnings.append(
+                        f"copy-first skipped for {item.path}: "
+                        f"{format_bytes(size)} would take the copies past "
+                        f"copy-first's limit of "
+                        f"{format_bytes(plan.copy_first_max)} "
+                        f"(--copy-first-max <size> raises it); it is moved "
+                        f"into the trash without the extra copy")
 
         # Where it goes. Per-volume first (a same-volume rename keeps every
         # timestamp, ACL and stream); the central store otherwise. An explicit
@@ -726,7 +734,9 @@ class TrashStore:
             dry_run: if True, plan and report but don't touch files
             scopes: ``--yes`` scopes in force (see ``_scopes``)
             copy_first: make a hash-verified copy of each item before moving
-            copy_first_max: byte limit for that copy (default 10 MB)
+            copy_first_max: byte budget for those copies (default 10 MB);
+                an item that does not fit is moved without a copy, with a
+                warning
 
         Returns:
             TrashResult with full details of what happened
@@ -1228,6 +1238,10 @@ class TrashStore:
             "warnings": entry.warnings,
             "copy_first": entry.copy_first,
             "staged_size": entry.staged_size,
+            # 0.10.55: written back too, or a re-save erased the recovery
+            # marks the reader (_load_folder) restores.
+            "recovered_at": entry.recovered_at,
+            "recovered_to": entry.recovered_to,
         }
 
     def _save_manifest(

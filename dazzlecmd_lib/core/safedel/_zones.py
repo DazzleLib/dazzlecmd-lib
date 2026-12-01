@@ -78,8 +78,12 @@ DEFAULT_CONFIG = {
     #                     script), off at an interactive console
     #         "always" -- on for every delete
     #         "off"    -- never, unless --yes copy-first asks for it
-    #   max_bytes: a batch larger than this is refused while copy-first is
-    #              on (override per call: --yes no-copy-first, or
+    #   The default stays "auto" (decided 2026-12-01): a cross-drive move is a
+    #   copy-and-delete, not an atomic rename, and there the copy protects the
+    #   content. Copies are meant to be short-lived (settle, issue #8). Change
+    #   it here, in ~/.safedel/config.json, or with SAFEDEL_COPY_FIRST.
+    #   max_bytes: the most copy-first copies in one call; an item past it is
+    #              moved without a copy, with a warning (override per call:
     #              --copy-first-max <size>)
     "copy_first": {
         "mode": "auto",

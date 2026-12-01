@@ -8,6 +8,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 
 This repository is the standalone home of the library, extracted from the dazzlecmd monorepo at v0.8.55 (2026-06-24). Commit history through 0.8.55 lives in the [dazzlecmd](https://github.com/DazzleTools/dazzlecmd) repository's git log (under `packages/dazzlecmd-lib/`); this CHANGELOG and all subsequent history continue here.
 
+## [0.10.55-alpha] - 2026-12-01
+
+### Changed
+- **Copy-first's size limit is a budget, not a refusal.** Copy-first (the verified extra copy made before an agent's delete) used to refuse the whole delete when the items were larger than its limit (10 MB by default). Now items are copied in order while they fit, and an item that would go past the limit is still moved into the trash, recoverable as always, without the extra copy, with a warning naming it (`copy-first skipped for ...`). `--copy-first-max <size>` still raises the limit for one call. Copy-first stays on by default when nobody is at the keyboard; `copy_first.mode` in `~/.safedel/config.json` or `SAFEDEL_COPY_FIRST` changes it.
+- **The command guard's refusals no longer point at `dz guarded`**, a command that was never built. They now say to run the deletion as one call on its own, or to use `dz safedel --yes <path>` for a folder that may hold links.
+
+### Fixed
+- **Re-saving a batch's record no longer erases its recovery marks.** `recovered_at` and `recovered_to` were read from a batch's manifest but not written back, so any re-save lost them.
+
+### Tests
+- The copy-first default and both budget cases (an oversize item moved without a copy; small items copied, the rest moved); the recovery marks surviving a re-save; no refusal naming `dz guarded`; and the installed hook copy compared with the library file, so a change that was never re-copied to the hook fails the suite.
+
 ## [0.10.54-alpha] - 2026-11-23
 
 ### Fixed

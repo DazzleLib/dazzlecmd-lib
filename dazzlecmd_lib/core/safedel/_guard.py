@@ -2019,7 +2019,11 @@ def _rules(v, A):
 # ----------------------------------------------------------------------------
 
 USE_HEADER = "Do this instead (one call each; read the result before the next):"
-OVERRIDE_HINT = "If the unrecoverable form is truly what you need: dz guarded -- <the command>   (prints the preview; a human confirms the run)"
+# 0.10.55: this used to advertise `dz guarded`, a verb that was never built
+# (the 2026-12-01 oracle review recommends not building it: a human-confirm
+# step is what Claude Code's own `ask` permission rules already are).
+OVERRIDE_HINT = ("If the deletion is truly what you need: run it as one call on its own; "
+                 "for a folder that may hold links, use dz safedel --yes <path>, which moves links as links")
 _PLACEHOLDER = re.compile(r"<([A-Za-z][\w-]*)>")
 
 

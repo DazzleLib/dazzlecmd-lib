@@ -618,3 +618,32 @@ def test_exit_codes_agree_with_safedel():
                  "EXIT_BLOCKED", "EXIT_POSTCONDITION"):
         assert getattr(G, name) == getattr(_verdict, name), name
     assert G.EXIT_CODES == _verdict.EXIT_CODES
+
+
+def test_the_installed_hook_copy_matches_the_library():
+    """The hook runs a COPY of _guard.py (it cannot import the package). The
+    mechanism test above only shows the comparison can fail; this compares the
+    real installed copy, so a change here that was never re-copied goes red
+    (it went unnoticed once, 2026-12-01). Skipped where no hook is installed."""
+    installed = os.path.join(os.environ.get("CLAUDE_USER_DIR") or os.path.join(os.path.expanduser("~"), "claude"),
+                             "hooks", "safedel-guard", "_guard.py")
+    if not os.path.isfile(installed):
+        pytest.skip("no installed hook copy at %s" % installed)
+    assert sha256(installed) == sha256(GUARD_PATH), (
+        "the installed hook copy is stale: re-copy %s to %s" % (GUARD_PATH, installed))
+
+
+@pytest.mark.parametrize("line, scope", [
+    ("git worktree remove w", "safedel"),
+    ("git clean -fd", "safedel"),
+    ("rm -rf a; rm -rf b", "full"),
+    ("ls && rm -rf out", "full"),
+])
+def test_no_refusal_points_at_a_command_that_does_not_exist(line, scope):
+    """0.10.55: refusals used to end with 'dz guarded -- <the command>', a verb
+    never built (oracle review 2026-12-01). The hint now gives advice that works."""
+    v = G.judge(line, "bash", {"scope": scope})
+    assert v.decision == G.DENY
+    text = G.render(v)
+    assert "dz guarded" not in text
+    assert "dz safedel --yes <path>" in text

@@ -464,15 +464,58 @@ def test_copy_first_of_a_tree_never_enters_a_link(tmp_path):
     assert (outside / "precious.txt").read_bytes() == b"P"
 
 
-def test_copy_first_over_its_limit_refuses_the_batch(tmp_path, no_moves):
+def test_a_manifest_resave_keeps_the_recovery_marks(tmp_path):
+    """_entry_to_dict wrote every field except recovered_at / recovered_to,
+    so re-saving a manifest erased them; settle's missing-item rule (issue #8)
+    depends on them. Found by the 2026-11-29 settle review."""
+    f = _write(tmp_path / "src" / "doc.txt", b"x")
+    store = _store_in(tmp_path)
+    entry = store.trash([str(f)]).entries[0]
+    entry.recovered_at = "2026-12-01T00:00:00+00:00"
+    entry.recovered_to = str(f)
+    d = store._entry_to_dict(entry)
+    assert d["recovered_at"] == "2026-12-01T00:00:00+00:00"
+    assert d["recovered_to"] == str(f)
+
+
+def test_copy_first_defaults_to_auto_and_is_configurable():
+    """Copy-first stays on for agents by default (decided 2026-12-01: a
+    cross-drive move is not atomic); the config file and SAFEDEL_COPY_FIRST
+    still change it."""
+    from dazzlecmd_lib.core.safedel._zones import copy_first_settings
+    assert copy_first_settings(config={}, env={})[0] == "auto"
+    assert copy_first_settings(config={"copy_first": {"mode": "off"}}, env={})[0] == "off"
+    assert copy_first_settings(config={}, env={"SAFEDEL_COPY_FIRST": "always"})[0] == "always"
+
+
+def test_copy_first_over_its_limit_moves_the_item_without_a_copy(tmp_path):
+    """0.10.55: the limit is a budget, not a refusal. The item is still moved
+    into the trash (recoverable); only the extra copy is skipped, and the
+    warning says so and names the way to raise the limit."""
     f = _write(tmp_path / "src" / "big.bin", b"z" * 200)
 
     result = _store_in(tmp_path).trash([str(f)], copy_first=True,
                                        copy_first_max=100)
 
-    assert result.refused and f.read_bytes() == b"z" * 200
-    assert "no-copy-first" in result.errors[0]
-    assert "--copy-first-max" in result.errors[0]
+    assert result.success and not result.refused
+    assert not f.exists()
+    assert result.entries[0].copy_first is None
+    assert any("copy-first skipped" in w and "--copy-first-max" in w
+               for w in result.warnings), result.warnings
+
+
+def test_copy_first_copies_what_fits_and_moves_the_rest(tmp_path):
+    small = _write(tmp_path / "src" / "small.bin", b"s" * 40)
+    big = _write(tmp_path / "src" / "big.bin", b"b" * 200)
+
+    result = _store_in(tmp_path).trash([str(small), str(big)], copy_first=True,
+                                       copy_first_max=100)
+
+    assert result.success and not small.exists() and not big.exists()
+    copied = {os.path.basename(e.original_path): bool(e.copy_first)
+              for e in result.entries}
+    assert copied == {"small.bin": True, "big.bin": False}
+    assert any("big.bin" in w for w in result.warnings)
 
 
 def test_copy_first_at_its_limit_is_allowed(tmp_path):
@@ -480,6 +523,7 @@ def test_copy_first_at_its_limit_is_allowed(tmp_path):
     result = _store_in(tmp_path).trash([str(f)], copy_first=True,
                                        copy_first_max=100)
     assert result.success
+    assert result.entries[0].copy_first          # at the limit, it is copied
 
 
 def test_a_copy_that_does_not_verify_leaves_the_original_in_place(

@@ -8,6 +8,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 
 This repository is the standalone home of the library, extracted from the dazzlecmd monorepo at v0.8.55 (2026-06-24). Commit history through 0.8.55 lives in the [dazzlecmd](https://github.com/DazzleTools/dazzlecmd) repository's git log (under `packages/dazzlecmd-lib/`); this CHANGELOG and all subsequent history continue here.
 
+## [0.10.56-alpha] - 2026-12-01
+
+### Added
+- **`core.safedel._settle.settle()`: copy-first copies are released once the moved item is proven identical** ([#8](https://github.com/DazzleLib/dazzlecmd-lib/issues/8), engine part). After a batch's window has passed (24 hours for now; the stepped-down window comes next), each stored item is compared with its copy: the same files, sizes and SHA-256, every recorded link still a link to the same target, the top-level modified time unchanged. When they match, the copy is removed and the manifest records `released_at`; when they don't, the copy is kept and the batch is flagged with the reason, and not re-checked until a person acknowledges it. A stored item that is missing releases its copy only when the entry is marked recovered. Settle never touches a stored item. It takes one lock per trash store (the automatic pass skips a busy store rather than waiting), settles only finished batches, smallest first, within a time cap that still handles at least one batch per run, and leaves copies larger than the automatic pass's ceiling for an explicit run. Removing a copy writes an intent to the manifest first, refuses a link anywhere inside the copy or a copy folder that resolves outside its batch, and is finished by the next run if it was interrupted. Not yet wired to the CLI: the `settle` verb, the automatic pass on every command and the flag in `list` come in a later release.
+
 ## [0.10.55-alpha] - 2026-12-01
 
 ### Changed

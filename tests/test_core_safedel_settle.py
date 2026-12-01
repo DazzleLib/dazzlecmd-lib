@@ -1,0 +1,203 @@
+"""Settle: copy-first copies released once the moved item is proven identical (#8).
+
+Every test builds its own store under tmp_path (rule 1b: nothing here can reach
+a real trash store). Time is passed in, never waited for.
+"""
+import datetime
+import json
+import os
+import sys
+
+import pytest
+
+import dazzlecmd_lib.core.safedel as sd
+from dazzlecmd_lib.core.safedel import _settle
+
+WINDOWS = sys.platform == "win32"
+UTC = datetime.timezone.utc
+
+
+def _store(tmp_path):
+    return sd.TrashStore(store_path=str(tmp_path / "trash"), registry_path=str(tmp_path / "r.json"))
+
+
+def _write(path, data=b"x"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def _dir_link(target, link):
+    if WINDOWS:
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(str(target), str(link), target_is_directory=True)
+
+
+def _stage(store, path):
+    r = store.trash([str(path)], copy_first=True)
+    assert r.success, r.errors
+    return r
+
+
+def _later(hours=25):
+    return datetime.datetime.now(UTC) + datetime.timedelta(hours=hours)
+
+
+def _manifest(r):
+    return json.load(open(os.path.join(r.folder_path, "manifest.json"), encoding="utf-8"))
+
+
+def _cf(r):
+    return os.path.isdir(os.path.join(r.folder_path, "copy-first"))
+
+
+def _stored(r):
+    e = [e for e in _manifest(r)["entries"] if e.get("copy_first")][0]
+    return os.path.join(r.folder_path, e["content_path"])
+
+
+def _rec(r):
+    return [e["copy_first"] for e in _manifest(r)["entries"] if e.get("copy_first")][0]
+
+
+def test_a_copy_is_kept_before_the_window(tmp_path):
+    store = _store(tmp_path)
+    r = _stage(store, _write(tmp_path / "src" / "a.txt"))
+    rep = _settle.settle(store, now=datetime.datetime.now(UTC))
+    assert _cf(r) and [o.state for o in rep.outcomes] == ["not-due"]
+
+
+def test_after_the_window_a_matching_copy_is_released_and_recorded(tmp_path):
+    store = _store(tmp_path)
+    r = _stage(store, _write(tmp_path / "src" / "d" / "a.txt", b"A"))
+    stored = _stored(r)
+    before = open(stored, "rb").read()
+    rep = _settle.settle(store, now=_later())
+    assert [o.state for o in rep.outcomes] == ["released"]
+    assert not _cf(r)
+    assert _rec(r).get("released_at") and _rec(r).get("verified") is True
+    assert open(stored, "rb").read() == before                 # the stored item is untouched
+
+
+def test_a_changed_file_keeps_the_copy_and_flags_the_batch(tmp_path):
+    store = _store(tmp_path)
+    r = _stage(store, _write(tmp_path / "src" / "d" / "a.txt", b"A"))
+    open(_stored(r), "wb").write(b"CHANGED")
+    rep = _settle.settle(store, now=_later())
+    assert rep.outcomes[0].state == "flagged" and "differ" in rep.outcomes[0].reason
+    assert _cf(r) and "differ" in _rec(r)["settle_flag"]["reason"]
+    # a flagged batch is not re-verified on the next run
+    assert _settle.settle(store, now=_later()).outcomes[0].reason.startswith("already flagged")
+
+
+def test_a_changed_top_level_time_keeps_the_copy(tmp_path):
+    store = _store(tmp_path)
+    r = _stage(store, _write(tmp_path / "src" / "a.txt", b"A"))
+    stored = os.path.join(r.folder_path, "content", "a.txt")
+    os.utime(stored, (1_000_000_000, 1_000_000_000))
+    rep = _settle.settle(store, now=_later())
+    assert rep.outcomes[0].state == "flagged" and "modified time" in rep.outcomes[0].reason
+    assert _cf(r)
+
+
+def test_a_link_with_a_changed_target_keeps_the_copy(tmp_path):
+    store = _store(tmp_path)
+    t1, t2 = tmp_path / "t1", tmp_path / "t2"
+    t1.mkdir(); t2.mkdir()
+    src = tmp_path / "src" / "d"
+    _write(src / "f.txt")
+    _dir_link(t1, src / "link")
+    r = _stage(store, src)
+    stored_link = os.path.join(r.folder_path, "content", "d", "link")
+    os.rmdir(stored_link) if WINDOWS else os.unlink(stored_link)   # removes the link only
+    _dir_link(t2, stored_link)
+    rep = _settle.settle(store, now=_later())
+    assert rep.outcomes[0].state == "flagged" and "points elsewhere" in rep.outcomes[0].reason
+    assert _cf(r) and os.path.isdir(t1) and os.path.isdir(t2)
+
+
+def test_a_missing_stored_item_releases_only_when_marked_recovered(tmp_path):
+    store = _store(tmp_path)
+    r1 = _stage(store, _write(tmp_path / "src" / "one.txt"))
+    os.remove(os.path.join(r1.folder_path, "content", "one.txt"))
+    assert _settle.settle(store, now=_later()).outcomes[0].state == "flagged"
+    assert _cf(r1)
+
+    r2 = _stage(store, _write(tmp_path / "src2" / "two.txt"))
+    os.remove(os.path.join(r2.folder_path, "content", "two.txt"))
+    m = _manifest(r2)
+    m["entries"][0]["recovered_at"] = "2026-12-01T00:00:00+00:00"
+    json.dump(m, open(os.path.join(r2.folder_path, "manifest.json"), "w", encoding="utf-8"))
+    rep = _settle.settle(store, now=_later())
+    assert {o.folder: o.state for o in rep.outcomes}[r2.folder_name] == "released"
+    assert not _cf(r2)
+
+
+def test_a_link_planted_inside_the_copy_is_refused_and_its_target_untouched(tmp_path):
+    store = _store(tmp_path)
+    precious = tmp_path / "precious"
+    _write(precious / "keep.txt", b"KEEP")
+    src = tmp_path / "src" / "d"
+    _write(src / "f.txt")
+    r = _stage(store, src)
+    # the same link in the stored item and the copy, so only the link scan can stop it
+    _dir_link(precious, os.path.join(r.folder_path, "content", "d", "planted"))
+    _dir_link(precious, os.path.join(r.folder_path, "copy-first", "d", "planted"))
+    rep = _settle.settle(store, now=_later())
+    assert rep.outcomes[0].state == "flagged" and "holds a link" in rep.outcomes[0].reason
+    assert (precious / "keep.txt").read_bytes() == b"KEEP" and _cf(r)
+
+
+def test_a_busy_lock_makes_the_lazy_pass_skip(tmp_path):
+    from dazzle_filekit.locking import exclusive_lock
+    store = _store(tmp_path)
+    r = _stage(store, _write(tmp_path / "src" / "a.txt"))
+    with exclusive_lock(str(tmp_path / "trash" / _settle.LOCK_NAME), timeout=1):
+        rep = _settle.settle(store, now=_later(), lazy=True)
+    assert [o.state for o in rep.outcomes] == ["busy"] and _cf(r)
+    assert _settle.settle(store, now=_later(), lazy=True).outcomes[0].state == "released"
+
+
+def test_the_time_cap_defers_the_rest_and_nothing_waits_forever(tmp_path):
+    store = _store(tmp_path)
+    rs = [_stage(store, _write(tmp_path / ("s%d" % i) / "a.txt", b"x" * (i + 1))) for i in range(3)]
+    tick = iter(range(1000))
+    clock = lambda: next(tick) * 10.0                       # each call 10 s later
+    for run in range(3):
+        rep = _settle.settle(store, now=_later(), cap_seconds=1, clock=clock)
+        assert len(rep.of("released")) == 1                 # at least one per run
+    assert not any(_cf(r) for r in rs)
+
+
+def test_the_lazy_pass_leaves_a_large_copy_for_the_settle_verb(tmp_path):
+    store = _store(tmp_path)
+    r = _stage(store, _write(tmp_path / "src" / "big.bin", b"z" * 2048))
+    rep = _settle.settle(store, now=_later(), lazy=True, max_bytes=1024)
+    assert rep.outcomes[0].state == "deferred-too-big" and _cf(r)
+    assert _settle.settle(store, now=_later()).outcomes[0].state == "released"
+
+
+def test_an_interrupted_release_is_finished_on_the_next_run(tmp_path):
+    store = _store(tmp_path)
+    r = _stage(store, _write(tmp_path / "src" / "a.txt"))
+    m = _manifest(r)
+    for e in m["entries"]:
+        if e.get("copy_first"):
+            e["copy_first"]["release_intent"] = "2026-12-01T00:00:00+00:00"
+    json.dump(m, open(os.path.join(r.folder_path, "manifest.json"), "w", encoding="utf-8"))
+    import shutil
+    shutil.rmtree(os.path.join(r.folder_path, "copy-first"))     # the crash happened after removal
+    rep = _settle.settle(store, now=datetime.datetime.now(UTC))   # even before the window
+    assert rep.outcomes[0].state == "released" and _rec(r).get("released_at")
+    assert "release_intent" not in _rec(r)
+
+
+def test_a_dry_run_changes_nothing(tmp_path):
+    store = _store(tmp_path)
+    r = _stage(store, _write(tmp_path / "src" / "a.txt"))
+    before = open(os.path.join(r.folder_path, "manifest.json"), "rb").read()
+    rep = _settle.settle(store, now=_later(), dry_run=True)
+    assert rep.outcomes[0].reason == "would release" and _cf(r)
+    assert open(os.path.join(r.folder_path, "manifest.json"), "rb").read() == before

@@ -840,6 +840,9 @@ class TrashStore:
                                     f"{record['skipped']}; it is moved into the trash as is")
                 else:
                     record["path"] = "copy-first/" + item.staged_name
+                    # 0.10.57: when settle may release this copy, fixed now (UTC).
+                    from ._settle import stamp_release_after
+                    stamp_release_after(record, plan.store_path)
                     entry.copy_first = record
 
             # Stage to trash

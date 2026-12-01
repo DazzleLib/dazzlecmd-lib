@@ -8,6 +8,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 
 This repository is the standalone home of the library, extracted from the dazzlecmd monorepo at v0.8.55 (2026-06-24). Commit history through 0.8.55 lives in the [dazzlecmd](https://github.com/DazzleTools/dazzlecmd) repository's git log (under `packages/dazzlecmd-lib/`); this CHANGELOG and all subsequent history continue here.
 
+## [0.10.57-alpha] - 2026-12-01
+
+### Added
+- **Settle's window steps down over time** ([#8](https://github.com/DazzleLib/dazzlecmd-lib/issues/8)). A copy-first copy may be released 24 hours after its delete at first; the window shrinks by one hour each day after the store's first copy-first delete, down to 2 hours (from day 22). Each copy's release time is recorded in UTC when it is made, so a later, shorter setting never shortens a copy already in the trash, while a longer setting does lengthen a pending one. A recorded time implausibly far ahead is clamped to the window it was made under. Copies made before this release get the full 24 hours. Configure with `copy_first.release_after` in `~/.safedel/config.json`: `start_hours` (24; 0 means release as soon as settle runs), `floor_hours` (2), `step_hours_per_day` (1).
+
 ## [0.10.56-alpha] - 2026-12-01
 
 ### Added

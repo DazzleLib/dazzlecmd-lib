@@ -201,3 +201,68 @@ def test_a_dry_run_changes_nothing(tmp_path):
     rep = _settle.settle(store, now=_later(), dry_run=True)
     assert rep.outcomes[0].reason == "would release" and _cf(r)
     assert open(os.path.join(r.folder_path, "manifest.json"), "rb").read() == before
+
+
+# -- the window (U5) ------------------------------------------------------------
+
+RAMP = {"start_hours": 24.0, "floor_hours": 2.0, "step_hours_per_day": 1.0}
+
+
+@pytest.mark.parametrize("day, hours", [(0, 24), (10, 14), (22, 2), (30, 2)])
+def test_the_window_steps_down_an_hour_a_day_to_two(day, hours):
+    assert _settle.window_hours_for(day, RAMP) == hours
+
+
+def test_a_zero_start_settles_at_once():
+    assert _settle.window_hours_for(0, dict(RAMP, start_hours=0)) == 0
+
+
+def test_staging_records_a_utc_release_time(tmp_path):
+    store = _store(tmp_path)
+    r = _stage(store, _write(tmp_path / "src" / "a.txt"))
+    t = datetime.datetime.fromisoformat(_rec(r)["release_after"])
+    assert t.utcoffset() == datetime.timedelta(0)
+    assert os.path.isfile(tmp_path / "trash" / _settle.RAMP_FILE)
+
+
+def _set_release_after(r, when):
+    m = _manifest(r)
+    for e in m["entries"]:
+        if e.get("copy_first"):
+            e["copy_first"]["release_after"] = when.isoformat()
+    json.dump(m, open(os.path.join(r.folder_path, "manifest.json"), "w", encoding="utf-8"))
+
+
+def test_a_shorter_setting_never_shortens_a_pending_batch(tmp_path):
+    store = _store(tmp_path)
+    r = _stage(store, _write(tmp_path / "src" / "a.txt"))
+    _set_release_after(r, datetime.datetime.now(UTC) + datetime.timedelta(hours=20))
+    rep = _settle.settle(store, now=_later(5), settings=dict(RAMP, start_hours=1, floor_hours=1))
+    assert rep.outcomes[0].state == "not-due" and _cf(r)       # the recorded 20 h beats today's 1 h setting
+
+
+def test_a_longer_setting_lengthens_a_pending_batch(tmp_path):
+    store = _store(tmp_path)
+    r = _stage(store, _write(tmp_path / "src" / "a.txt"))
+    _set_release_after(r, datetime.datetime.now(UTC) + datetime.timedelta(hours=1))
+    rep = _settle.settle(store, now=_later(5), settings=dict(RAMP, start_hours=48, floor_hours=48))
+    assert rep.outcomes[0].state == "not-due"                  # the current 48 h window wins
+
+
+def test_an_implausible_future_release_time_is_clamped(tmp_path):
+    store = _store(tmp_path)
+    r = _stage(store, _write(tmp_path / "src" / "a.txt"))
+    _set_release_after(r, datetime.datetime(2099, 1, 1, tzinfo=UTC))
+    rep = _settle.settle(store, now=_later(25), settings=RAMP)
+    assert rep.outcomes[0].state == "released"
+
+
+def test_an_older_batch_without_a_release_time_gets_the_longest_window(tmp_path):
+    store = _store(tmp_path)
+    r = _stage(store, _write(tmp_path / "src" / "a.txt"))
+    m = _manifest(r)
+    for e in m["entries"]:
+        (e.get("copy_first") or {}).pop("release_after", None)
+    json.dump(m, open(os.path.join(r.folder_path, "manifest.json"), "w", encoding="utf-8"))
+    assert _settle.settle(store, now=_later(23), settings=RAMP).outcomes[0].state == "not-due"
+    assert _settle.settle(store, now=_later(25), settings=RAMP).outcomes[0].state == "released"

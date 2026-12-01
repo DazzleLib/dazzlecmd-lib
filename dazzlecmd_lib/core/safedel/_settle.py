@@ -236,13 +236,112 @@ def _flag(store, folder, manifest: Dict[str, Any], reason: str, now: datetime.da
 
 # -- the run ------------------------------------------------------------------
 
-def release_time(folder, manifest: Dict[str, Any], window_hours: float) -> datetime.datetime:
-    """When this batch's copies may be released. (The ramp and a stored
-    per-batch release time come with the window unit.)"""
+# -- the window (0.10.57) -------------------------------------------------------
+#
+# The maintainer, 2026-11-28: "For myself I want it to be every 24 hours to
+# start and then as we use our tool more we can basically decrease it each day
+# perhaps down an hour? And when we get to 24 days we can have settle resolve
+# at 2 hours?" -- chosen at the gate 2026-11-29: "1 hour a day".
+#
+# window(day) = max(floor, start - step * day), day = whole days since the
+# store's ramp began; start 0 means "settle at once". Each copy-first record
+# gets release_after (UTC) when it is staged. Settle uses the LATER of that
+# and what the current setting gives, so a change can lengthen a pending
+# batch but never shorten it; a release_after implausibly far ahead (beyond
+# deleted_at + start) is clamped to deleted_at + start.
+
+RAMP_DEFAULTS = {"start_hours": 24.0, "floor_hours": 2.0, "step_hours_per_day": 1.0}
+RAMP_FILE = ".settle-ramp-start"
+
+
+def ramp_settings(config: Optional[Dict[str, Any]] = None) -> Dict[str, float]:
+    """start_hours, floor_hours, step_hours_per_day from config
+    ``copy_first.release_after`` (defaults 24, 2, 1)."""
+    if config is None:
+        from ._zones import load_config
+        config = load_config()
+    section = ((config.get("copy_first") or {}).get("release_after") or {})
+    out = dict(RAMP_DEFAULTS)
+    for k in out:
+        try:
+            if section.get(k) is not None:
+                out[k] = max(0.0, float(section[k]))
+        except (TypeError, ValueError):
+            pass
+    out["floor_hours"] = min(out["floor_hours"], out["start_hours"])
+    return out
+
+
+def window_hours_for(day: float, settings: Dict[str, float]) -> float:
+    if settings["start_hours"] <= 0:
+        return 0.0
+    return max(settings["floor_hours"], settings["start_hours"] - settings["step_hours_per_day"] * max(0, int(day)))
+
+
+def ramp_start(store_root: str, now: datetime.datetime, create: bool = True) -> datetime.datetime:
+    """The day this store's ramp began, recorded once in the store root."""
+    path = os.path.join(store_root, RAMP_FILE)
+    try:
+        return datetime.datetime.fromisoformat(open(path, encoding="utf-8").read().strip())
+    except (OSError, ValueError):
+        if create and os.path.isdir(store_root):
+            try:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(_iso(now))
+            except OSError:
+                pass
+        return now
+
+
+def current_window(store_root: str, now: datetime.datetime,
+                   settings: Optional[Dict[str, float]] = None) -> float:
+    settings = settings or ramp_settings()
+    days = (now - ramp_start(store_root, now)).total_seconds() / 86400.0
+    return window_hours_for(days, settings)
+
+
+def stamp_release_after(record: Dict[str, Any], store_root: str,
+                        now: Optional[datetime.datetime] = None,
+                        settings: Optional[Dict[str, float]] = None) -> None:
+    """Fix a copy-first record's release time at staging (UTC)."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    hours = current_window(store_root, now, settings)
+    record["release_after"] = _iso(now + datetime.timedelta(hours=hours))
+    record["window_hours"] = hours
+
+
+def release_time(folder, manifest: Dict[str, Any], window_hours: Optional[float] = None,
+                 settings: Optional[Dict[str, float]] = None,
+                 now: Optional[datetime.datetime] = None) -> datetime.datetime:
+    """When this batch's copies may be released (see the window notes above)."""
+    settings = settings or ramp_settings()
+    start = settings["start_hours"] if window_hours is None else window_hours
     deleted = folder.deleted_at
     if deleted.tzinfo is None:
         deleted = deleted.astimezone()          # naive local time, read as local
-    return deleted + datetime.timedelta(hours=window_hours)
+    longest = deleted + datetime.timedelta(hours=start)
+    recorded = []
+    for e in _copy_entries(manifest):
+        raw = e["copy_first"].get("release_after")
+        try:
+            t = datetime.datetime.fromisoformat(raw) if raw else None
+        except ValueError:
+            t = None
+        if t is not None:
+            # clamp an implausible future time -- bounded by the window the
+            # batch was staged under (plus an hour), never by today's setting,
+            # which would shorten it through the back door
+            staged_window = e["copy_first"].get("window_hours")
+            bound = deleted + datetime.timedelta(
+                hours=max(start, float(staged_window) if staged_window is not None else start) + 1)
+            recorded.append(min(t, bound))
+    if not recorded:
+        return longest                          # older batches: the longest window
+    store_root = os.path.dirname(folder.folder_path)
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    current = deleted + datetime.timedelta(
+        hours=current_window(store_root, now, settings) if window_hours is None else window_hours)
+    return max(max(recorded), current)      # lengthen, never shorten
 
 
 def _copy_bytes(manifest: Dict[str, Any]) -> int:
@@ -264,7 +363,8 @@ def _status(manifest: Dict[str, Any]) -> str:
 
 
 def settle(store, *, now: Optional[datetime.datetime] = None,
-           window_hours: float = DEFAULT_WINDOW_HOURS,
+           window_hours: Optional[float] = None,
+           settings: Optional[Dict[str, float]] = None,
            lazy: bool = False, dry_run: bool = False,
            cap_seconds: Optional[float] = None, max_bytes: Optional[int] = None,
            clock=time.monotonic, lock_timeout: Optional[float] = None) -> SettleReport:
@@ -275,6 +375,7 @@ def settle(store, *, now: Optional[datetime.datetime] = None,
     """
     from dazzle_filekit.locking import LockTimeoutError, exclusive_lock
     now = now or datetime.datetime.now(datetime.timezone.utc)
+    settings = settings or ramp_settings()
     if lazy:
         cap_seconds = LAZY_CAP_SECONDS if cap_seconds is None else cap_seconds
         max_bytes = LAZY_MAX_BYTES if max_bytes is None else max_bytes
@@ -315,7 +416,7 @@ def settle(store, *, now: Optional[datetime.datetime] = None,
                         _release(store, f, manifest, now)
                     report.outcomes.append(SettleOutcome(f.folder_name, "released", "finished an interrupted release", size))
                     continue
-                if now < release_time(f, manifest, window_hours):
+                if now < release_time(f, manifest, window_hours, settings, now):
                     report.outcomes.append(SettleOutcome(f.folder_name, "not-due", "", size))
                     continue
                 if handled and cap_seconds is not None and clock() - start > cap_seconds:

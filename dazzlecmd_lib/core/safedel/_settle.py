@@ -376,6 +376,8 @@ def _status(manifest: Dict[str, Any]) -> str:
         return "released"
     if any(r.get("release_intent") and not r.get("released_at") for r in recs):
         return "intent"
+    if any(r.get("settle_acknowledged_at") for r in recs):
+        return "acknowledged"          # a person looked; the copy is kept
     if any(r.get("settle_flag") for r in recs):
         return "flagged"
     return "unsettled"
@@ -423,7 +425,7 @@ def settle(store, *, now: Optional[datetime.datetime] = None,
             for f in group:
                 manifest, size = f.manifest, _copy_bytes(f.manifest)
                 st = _status(manifest)
-                if st in ("released", "none"):
+                if st in ("released", "none", "acknowledged"):
                     continue
                 if st == "flagged":
                     report.outcomes.append(SettleOutcome(f.folder_name, "flagged", "already flagged; waiting for a person", size))
@@ -465,3 +467,45 @@ def settle(store, *, now: Optional[datetime.datetime] = None,
         finally:
             lock.__exit__(None, None, None)
     return report
+
+
+# -- the person's controls (0.10.60) -------------------------------------------
+
+def settle_enabled(config: Optional[Dict[str, Any]] = None) -> bool:
+    """False when ``copy_first.settle`` is ``off`` in the config (the
+    automatic pass is then skipped; ``dz safedel settle`` still runs)."""
+    if config is None:
+        from ._zones import load_config
+        config = load_config()
+    value = (config.get("copy_first") or {}).get("settle", "auto")
+    return str(value).lower() not in ("off", "false", "no", "0")
+
+
+def acknowledge(store, folder_name: str, now: Optional[datetime.datetime] = None) -> bool:
+    """Clear a batch's settle flag after a person looked. The copy is kept for
+    good (settle no longer re-checks it); only clean removes it. Returns
+    False when the batch is unknown or not flagged."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    folder = store.get_folder(folder_name)
+    if not folder or not folder.manifest:
+        return False
+    manifest = folder.manifest
+    recs = [e["copy_first"] for e in _copy_entries(manifest)]
+    if not any(r.get("settle_flag") for r in recs):
+        return False
+    for r in recs:
+        flag = r.pop("settle_flag", None)
+        if flag:
+            r["settle_acknowledged_at"] = _iso(now)
+            r["settle_acknowledged_flag"] = flag
+    store._save_manifest(manifest, os.path.join(folder.folder_path, "manifest.json"))
+    return True
+
+
+def flag_reason(manifest: Optional[Dict[str, Any]]) -> Optional[str]:
+    """The settle flag's reason for a batch, if it is flagged."""
+    for e in _copy_entries(manifest or {}):
+        flag = e["copy_first"].get("settle_flag")
+        if flag:
+            return flag.get("reason") or "flagged"
+    return None

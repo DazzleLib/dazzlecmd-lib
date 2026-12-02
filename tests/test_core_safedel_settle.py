@@ -336,3 +336,37 @@ def test_a_same_drive_delete_no_longer_warns_on_space(tmp_path, monkeypatch):
     r = store.trash([str(f)], copy_first=False)
     assert r.success and not any("low" == w for w in r.warnings)
     assert calls == []                                       # a rename needs no space check
+
+
+# -- the person's controls (U8) -------------------------------------------------
+
+def _flagged_batch(tmp_path):
+    store = _store(tmp_path)
+    r = _stage(store, _write(tmp_path / "src" / "d" / "a.txt", b"A"))
+    open(_stored(r), "wb").write(b"CHANGED")
+    assert _settle.settle(store, now=_later()).outcomes[0].state == "flagged"
+    return store, r
+
+
+def test_acknowledging_a_flag_keeps_the_copy_and_stops_rechecking(tmp_path):
+    store, r = _flagged_batch(tmp_path)
+    assert _settle.acknowledge(store, r.folder_name) is True
+    assert "settle_flag" not in _rec(r) and _rec(r).get("settle_acknowledged_at")
+    assert _settle.settle(store, now=_later()).outcomes == [] and _cf(r)
+    assert _settle.acknowledge(store, r.folder_name) is False      # nothing left to acknowledge
+
+
+def test_the_off_switch_is_read_from_the_config():
+    assert _settle.settle_enabled({}) is True
+    assert _settle.settle_enabled({"copy_first": {"settle": "off"}}) is False
+
+
+def test_list_and_status_show_a_flagged_batch(tmp_path, capsys):
+    from dazzlecmd_lib.core.safedel import cmd_list, cmd_status
+    store, r = _flagged_batch(tmp_path)
+    capsys.readouterr()
+    cmd_list(store, positional_args=[])
+    out = capsys.readouterr().out
+    assert "COPY KEPT, settle flagged it" in out and r.folder_name in out
+    cmd_status(store)
+    assert "Copies kept by settle (flagged): 1" in capsys.readouterr().out

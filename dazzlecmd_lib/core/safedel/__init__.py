@@ -77,6 +77,12 @@ from dazzlecmd_lib.core.safedel._verdict import (
 )
 from dazzlecmd_lib.core.safedel._zones import copy_first_settings
 from dazzlecmd_lib.core.safedel._copyfirst import parse_size, format_bytes
+from dazzlecmd_lib.core.safedel._settle import (
+    settle,
+    acknowledge,
+    settle_enabled,
+    SettleReport,
+)
 from dazzlecmd_lib.core.safedel._junctions import (
     links_pointing_at,
     register_link,
@@ -86,6 +92,10 @@ from dazzlecmd_lib.core.safedel._junctions import (
 )
 
 __all__ = [
+    "settle",
+    "acknowledge",
+    "settle_enabled",
+    "SettleReport",
     "register_link",
     "unregister_link",
     "read_registry",

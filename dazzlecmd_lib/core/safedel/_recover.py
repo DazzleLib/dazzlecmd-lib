@@ -287,6 +287,12 @@ def cmd_list(
         age_str = format_age(age)
 
         print(f"  [{zone.label}] {name} ({age_str} ago)")
+        # 0.10.60: a copy-first copy settle kept because something differed.
+        from ._settle import flag_reason
+        flagged = flag_reason(folder.manifest)
+        if flagged:
+            print(f"    COPY KEPT, settle flagged it: {flagged}  "
+                  f"(dz safedel settle --acknowledge {name} after looking)")
         for entry in folder.entries:
             type_str = entry.file_type
             target_str = ""
@@ -1052,6 +1058,12 @@ def cmd_status(store: TrashStore) -> int:
     print(f"  Folders: {stats.total_folders}")
     print(f"  Entries: {stats.total_entries}")
     print(f"  Total size: {_format_size(stats.total_size_bytes)}")
+    # 0.10.60: batches whose copy-first copy settle kept and flagged.
+    from ._settle import flag_reason
+    flagged = [f.folder_name for f in store.list_entries() if flag_reason(f.manifest)]
+    if flagged:
+        print(f"  Copies kept by settle (flagged): {len(flagged)} -- "
+              f"{', '.join(flagged[:5])}{' ...' if len(flagged) > 5 else ''}")
 
     if stats.oldest:
         oldest_dt = parse_folder_datetime(stats.oldest)

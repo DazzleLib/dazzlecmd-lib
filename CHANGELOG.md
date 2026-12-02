@@ -8,6 +8,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 
 This repository is the standalone home of the library, extracted from the dazzlecmd monorepo at v0.8.55 (2026-06-24). Commit history through 0.8.55 lives in the [dazzlecmd](https://github.com/DazzleTools/dazzlecmd) repository's git log (under `packages/dazzlecmd-lib/`); this CHANGELOG and all subsequent history continue here.
 
+## [0.10.60-alpha] - 2026-12-02
+
+### Added
+- **The person's controls for settle** ([#8](https://github.com/DazzleLib/dazzlecmd-lib/issues/8)): `settle`, `acknowledge` and `settle_enabled` are exported from `dazzlecmd_lib.core.safedel`. `acknowledge(store, batch)` clears a batch's settle flag after a person looked; its copy is then kept and settle stops re-checking it. `copy_first.settle: off` in `~/.safedel/config.json` switches the automatic pass off (`settle_enabled` reads it). `cmd_list` shows a flagged batch as `COPY KEPT, settle flagged it: <reason>`, and `cmd_status` counts them.
+
+### Tests
+- **A measurement of which deleting tools follow a junction inside a tree** (`tests/one-offs/measure_junction_deletes.py`, Windows): `shutil.rmtree`, Git Bash `rm -rf`, `Remove-Item -Recurse -Force` (PowerShell 7 and 5.1) and `rd /s /q` leave the junction's target alone; `robocopy /MIR` deletes through it. A control that follows links on purpose shows the probe can see a delete-through.
+
 ## [0.10.59-alpha] - 2026-12-02
 
 ### Changed

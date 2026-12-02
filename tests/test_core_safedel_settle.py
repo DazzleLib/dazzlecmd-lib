@@ -311,3 +311,28 @@ def test_an_older_record_without_an_index_falls_back_to_the_copy(tmp_path):
     open(_stored(r), "wb").write(b"CHANGED")
     rep = _settle.settle(store, now=_later())
     assert rep.outcomes[0].state == "flagged" and "differ from the copy" in rep.outcomes[0].reason
+
+
+# -- space-aware copies (U7) ----------------------------------------------------
+
+def test_low_free_space_skips_the_copies_and_names_the_drive(tmp_path, monkeypatch):
+    from dazzlecmd_lib.core.safedel import _store
+    monkeypatch.setattr(_store, "check_disk_space", lambda probe, need: "low" if need > 0 else None)
+    store = _store_mod = _store.TrashStore(store_path=str(tmp_path / "trash"), registry_path=str(tmp_path / "r.json"))
+    f = _write(tmp_path / "src" / "a.txt", b"A")
+    r = store.trash([str(f)], copy_first=True)
+    assert r.success and not f.exists()                       # still moved
+    assert r.entries[0].copy_first is None and not _cf(r)
+    drive = os.path.splitdrive(str(tmp_path))[0] or str(tmp_path / "trash")
+    assert any("copy-first skipped" in w and drive in w for w in r.warnings), r.warnings
+
+
+def test_a_same_drive_delete_no_longer_warns_on_space(tmp_path, monkeypatch):
+    from dazzlecmd_lib.core.safedel import _store
+    calls = []
+    monkeypatch.setattr(_store, "check_disk_space", lambda probe, need: calls.append(need) or "low")
+    store = _store.TrashStore(store_path=str(tmp_path / "trash"), registry_path=str(tmp_path / "r.json"))
+    f = _write(tmp_path / "src" / "a.txt", b"A")
+    r = store.trash([str(f)], copy_first=False)
+    assert r.success and not any("low" == w for w in r.warnings)
+    assert calls == []                                       # a rename needs no space check

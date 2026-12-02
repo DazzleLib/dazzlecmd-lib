@@ -669,12 +669,26 @@ class TrashStore:
         total_size = sum(i.survey.get("bytes", 0) for i in plan.items
                          if i.action == "rename")
         store_probe = _nearest_existing(plan.store_path)
-        space_warning = check_disk_space(
-            store_probe, total_size + plan.copy_first_bytes)
-        if space_warning:
-            plan.warnings.append(space_warning)
-
         cross_device = not is_same_volume(movable[0], plan.store_path)
+        # 0.10.59: a same-drive move is a rename and needs no space; only a
+        # cross-drive move (a copy) and copy-first's copies do. When the drive
+        # is short of space for the copies, they are skipped -- copies must not
+        # use up what is left -- and the items still move.
+        move_bytes = total_size if cross_device else 0
+        if plan.copy_first_bytes and check_disk_space(
+                store_probe, move_bytes + plan.copy_first_bytes):
+            for item in plan.items:
+                item.copy_first = False
+            plan.copy_first_bytes = 0
+            drive = os.path.splitdrive(store_probe)[0] or store_probe
+            plan.warnings.append(
+                f"copy-first skipped: {drive} is short of space for the extra "
+                f"copies; the items are moved into the trash without them")
+        if move_bytes:
+            space_warning = check_disk_space(store_probe, move_bytes)
+            if space_warning:
+                plan.warnings.append(space_warning)
+
         one_gb = 1024 * 1024 * 1024
         if cross_device and total_size > one_gb:
             size_gb = total_size / one_gb

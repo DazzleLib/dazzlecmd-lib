@@ -8,6 +8,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 
 This repository is the standalone home of the library, extracted from the dazzlecmd monorepo at v0.8.55 (2026-06-24). Commit history through 0.8.55 lives in the [dazzlecmd](https://github.com/DazzleTools/dazzlecmd) repository's git log (under `packages/dazzlecmd-lib/`); this CHANGELOG and all subsequent history continue here.
 
+## [0.10.59-alpha] - 2026-12-02
+
+### Changed
+- **Copy-first no longer uses up a drive that is short of space** ([#8](https://github.com/DazzleLib/dazzlecmd-lib/issues/8)). When the trash's drive lacks room for the extra copies (with filekit's 10% safety margin), they are skipped with a warning naming the drive (`copy-first skipped: C: is short of space ...`), and the items are still moved into the trash.
+
+### Fixed
+- **The free-space warning no longer fires for a same-drive delete.** It counted the moved items' size as space needed, though a move on one drive is a rename that needs none; now only a cross-drive move (which copies) and copy-first's copies are counted.
+
 ## [0.10.58-alpha] - 2026-12-01
 
 ### Added

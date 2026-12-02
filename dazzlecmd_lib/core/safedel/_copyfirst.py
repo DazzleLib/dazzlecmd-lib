@@ -170,7 +170,8 @@ def _sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def _copy_tree(src: str, dst: str) -> Tuple[int, int, List[Dict[str, str]]]:
+def _copy_tree(src: str, dst: str, index: Optional[Dict[str, Dict[str, Any]]] = None
+               ) -> Tuple[int, int, List[Dict[str, str]]]:
     """Copy the tree at ``src`` to ``dst`` and verify each file as it lands.
 
     Its own walk, on purpose: it never enters a link. (``shutil.copytree``
@@ -191,7 +192,7 @@ def _copy_tree(src: str, dst: str) -> Tuple[int, int, List[Dict[str, str]]]:
         s_dir, d_dir, rel = stack.pop()
         for entry in os.scandir(s_dir):
             try:
-                st = _copy_one_entry(entry, d_dir, rel, stack, links)
+                st = _copy_one_entry(entry, d_dir, rel, stack, links, index)
             except _ItemFailed:
                 raise
             except Exception as exc:
@@ -212,7 +213,7 @@ class _ItemFailed(OSError):
     """copy-first failed on one named item inside a folder."""
 
 
-def _copy_one_entry(entry, d_dir, rel, stack, links):
+def _copy_one_entry(entry, d_dir, rel, stack, links, index=None):
     """Copy (or record) one directory entry; returns its stat when a file was
     copied and verified, else None."""
     s_path = entry.path
@@ -243,6 +244,8 @@ def _copy_one_entry(entry, d_dir, rel, stack, links):
     shutil.copy2(s_path, d_path)
     if _sha256(s_path) != _sha256(d_path):
         raise OSError("copy differs from the original")
+    if index is not None:
+        index[r_path] = _index_entry(d_path, st)
     return st
 
 
@@ -269,14 +272,16 @@ def copy_first(path: str, dest: str, is_dir: bool) -> Dict[str, Any]:
             return {"skipped": kind.note(), "kind": kind.kind}
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     links: List[Dict[str, str]] = []
+    index: Dict[str, Dict[str, Any]] = {}
     try:
         if is_dir:
-            files, total, links = _copy_tree(path, dest)
+            files, total, links = _copy_tree(path, dest, index)
         else:
             shutil.copy2(path, dest)
             if _sha256(path) != _sha256(dest):
                 raise OSError("copy differs from the original: %s" % path)
             files, total = 1, os.lstat(path).st_size
+            index[""] = _index_entry(dest, os.lstat(path))
     except Exception as exc:
         leftover = _discard(dest)
         note = ("" if leftover is None else
@@ -290,7 +295,16 @@ def copy_first(path: str, dest: str, is_dir: bool) -> Dict[str, Any]:
               "verified": True}
     if links:
         record["links_not_copied"] = links
+    # 0.10.58: each copied file's hash, size and times as copied, so settle
+    # can verify the stored item against the record (not only the copy).
+    record["file_index"] = index
     return record
+
+
+def _index_entry(path: str, st) -> Dict[str, Any]:
+    """One file's record: its SHA-256 (of the verified copy, equal to the
+    original), size, and the original's modified time in nanoseconds."""
+    return {"sha256": _sha256(path), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
 
 
 def _make_writable_and_retry(func, target, exc):

@@ -144,16 +144,35 @@ def verify_entry(batch_path: str, entry: Dict[str, Any]) -> Tuple[bool, str]:
         if entry.get("recovered_at"):
             return True, ""
         return False, "%s: the stored item is missing and not marked recovered" % name
-    copy = os.path.join(batch_path, rec.get("path") or "")
-    if not rec.get("path") or not os.path.lexists(copy):
-        return False, "%s: the copy is missing" % name
-    try:
-        s_files, s_links = _tree(stored)
-        c_files, _ = _tree(copy)
-    except OSError as exc:
-        return False, "%s: unreadable (%s)" % (name, exc)
-    if s_files != c_files:
-        return False, "%s: the stored files differ from the copy" % name
+    index = rec.get("file_index")
+    if index is not None:
+        # 0.10.58: the record holds each file's hash, size and time as copied;
+        # verify the stored item against it, so a damaged copy cannot block
+        # (or fake) the check.
+        try:
+            s_files, s_links = _tree(stored)
+        except OSError as exc:
+            return False, "%s: unreadable (%s)" % (name, exc)
+        if s_files != {k: (v.get("size"), v.get("sha256")) for k, v in index.items()}:
+            return False, "%s: the stored files differ from the record" % name
+        for rel, v in index.items():
+            path = stored if rel == "" else os.path.join(stored, rel)
+            try:
+                if v.get("mtime_ns") is not None and abs(os.lstat(path).st_mtime_ns - v["mtime_ns"]) >= 1_000_000_000:
+                    return False, "%s: %s's modified time changed" % (name, rel or "the file")
+            except OSError as exc:
+                return False, "%s: unreadable (%s)" % (name, exc)
+    else:
+        copy = os.path.join(batch_path, rec.get("path") or "")
+        if not rec.get("path") or not os.path.lexists(copy):
+            return False, "%s: the copy is missing" % name
+        try:
+            s_files, s_links = _tree(stored)
+            c_files, _ = _tree(copy)
+        except OSError as exc:
+            return False, "%s: unreadable (%s)" % (name, exc)
+        if s_files != c_files:
+            return False, "%s: the stored files differ from the copy" % name
     for link in rec.get("links_not_copied") or []:
         path = link.get("path")
         if path not in s_links:

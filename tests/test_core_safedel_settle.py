@@ -266,3 +266,48 @@ def test_an_older_batch_without_a_release_time_gets_the_longest_window(tmp_path)
     json.dump(m, open(os.path.join(r.folder_path, "manifest.json"), "w", encoding="utf-8"))
     assert _settle.settle(store, now=_later(23), settings=RAMP).outcomes[0].state == "not-due"
     assert _settle.settle(store, now=_later(25), settings=RAMP).outcomes[0].state == "released"
+
+
+# -- per-file record (U6) -------------------------------------------------------
+
+def test_a_new_copy_record_carries_each_files_hash_size_and_time(tmp_path):
+    store = _store(tmp_path)
+    src = tmp_path / "src" / "d"
+    _write(src / "a.txt", b"A")
+    _write(src / "sub" / "b.txt", b"BB")
+    r = _stage(store, src)
+    idx = _rec(r)["file_index"]
+    assert set(idx) == {"a.txt", "sub/b.txt"}
+    assert idx["sub/b.txt"]["size"] == 2 and len(idx["sub/b.txt"]["sha256"]) == 64
+    assert isinstance(idx["a.txt"]["mtime_ns"], int)
+
+
+def test_a_damaged_copy_still_verifies_against_the_record(tmp_path):
+    store = _store(tmp_path)
+    r = _stage(store, _write(tmp_path / "src" / "d" / "a.txt", b"A"))
+    copy_file = [os.path.join(dp, f) for dp, _, fs in os.walk(os.path.join(r.folder_path, "copy-first")) for f in fs][0]
+    open(copy_file, "wb").write(b"DAMAGED")
+    assert _settle.settle(store, now=_later()).outcomes[0].state == "released"
+
+
+def test_a_changed_inner_file_time_keeps_the_copy(tmp_path):
+    store = _store(tmp_path)
+    src = tmp_path / "src" / "d"
+    _write(src / "a.txt", b"A")
+    _write(src / "sub" / "b.txt", b"B")
+    r = _stage(store, src)
+    os.utime(os.path.join(_stored(r), "sub", "b.txt"), (1_000_000_000, 1_000_000_000))
+    rep = _settle.settle(store, now=_later())
+    assert rep.outcomes[0].state == "flagged" and "sub/b.txt" in rep.outcomes[0].reason
+
+
+def test_an_older_record_without_an_index_falls_back_to_the_copy(tmp_path):
+    store = _store(tmp_path)
+    r = _stage(store, _write(tmp_path / "src" / "d" / "a.txt", b"A"))
+    m = _manifest(r)
+    for e in m["entries"]:
+        (e.get("copy_first") or {}).pop("file_index", None)
+    json.dump(m, open(os.path.join(r.folder_path, "manifest.json"), "w", encoding="utf-8"))
+    open(_stored(r), "wb").write(b"CHANGED")
+    rep = _settle.settle(store, now=_later())
+    assert rep.outcomes[0].state == "flagged" and "differ from the copy" in rep.outcomes[0].reason

@@ -8,6 +8,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 
 This repository is the standalone home of the library, extracted from the dazzlecmd monorepo at v0.8.55 (2026-06-24). Commit history through 0.8.55 lives in the [dazzlecmd](https://github.com/DazzleTools/dazzlecmd) repository's git log (under `packages/dazzlecmd-lib/`); this CHANGELOG and all subsequent history continue here.
 
+## [0.10.58-alpha] - 2026-12-01
+
+### Added
+- **Copy-first records each file's hash, size and modified time when it makes the copy** ([#8](https://github.com/DazzleLib/dazzlecmd-lib/issues/8)), and settle verifies the stored item against that record rather than against the copy. A damaged copy can no longer stop a correct release, and a changed modified time of a file *inside* a folder is now caught too. Batches made before this release, which have no such record, are still verified against their copy.
+
 ## [0.10.57-alpha] - 2026-12-01
 
 ### Added

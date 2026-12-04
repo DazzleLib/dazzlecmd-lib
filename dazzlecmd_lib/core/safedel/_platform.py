@@ -301,6 +301,37 @@ def _stage_regular(
         )
 
 
+def _make_writable_and_retry(func, target, exc):
+    """rmtree error handler: clear the read-only flag and try once more; if
+    that cannot be done, raise the original error (never swallow it)."""
+    try:
+        os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        raise exc if isinstance(exc, BaseException) else exc[1]
+    func(target)
+
+
+def remove_tree_clearing_readonly(path: str) -> None:
+    """Remove the folder ``path`` and everything in it, clearing read-only
+    flags as it goes (git object files are read-only). Refuses a link at the
+    root, and never enters a link inside (shutil.rmtree does not follow
+    symlinks or, on Windows, junctions). Raises OSError naming what is left.
+
+    0.10.61: the one helper for safedel's tree removals. Two sites used a
+    bare shutil.rmtree and stopped at the first read-only file -- a
+    cross-drive recovery of a git folder errored with the stored copy
+    half-removed (found by the 2026-12-02 refactor-advisor review; the same
+    defect class was fixed elsewhere in 0.10.50 and 0.10.51).
+    """
+    if os.path.islink(path) or (
+            getattr(os.lstat(path), "st_file_attributes", 0) & 0x400):
+        raise OSError("refusing to remove a link as a tree: %s" % path)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_make_writable_and_retry)
+    else:
+        shutil.rmtree(path, onerror=_make_writable_and_retry)
+
+
 def _discard_partial_copy(dest_path: str) -> Optional[str]:
     """Remove a partially copied item from the trash batch.
 
@@ -310,10 +341,18 @@ def _discard_partial_copy(dest_path: str) -> Optional[str]:
     if not os.path.lexists(dest_path):
         return None
     try:
-        if os.path.isdir(dest_path) and not os.path.islink(dest_path):
-            shutil.rmtree(dest_path)
+        reparse = bool(getattr(os.lstat(dest_path), "st_file_attributes", 0) & 0x400)
+        if os.path.islink(dest_path) or (reparse and os.path.isdir(dest_path)):
+            # a link (or junction) the copy recreated: remove the link only
+            os.rmdir(dest_path) if (reparse and not os.path.islink(dest_path)) else os.unlink(dest_path)
+        elif os.path.isdir(dest_path):
+            remove_tree_clearing_readonly(dest_path)
         else:
-            os.unlink(dest_path)
+            try:
+                os.unlink(dest_path)
+            except PermissionError:
+                os.chmod(dest_path, stat.S_IWRITE | stat.S_IREAD)
+                os.unlink(dest_path)
     except OSError as e:
         return f"Partial copy left in trash at {dest_path}: {e}"
     return None

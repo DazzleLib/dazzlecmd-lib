@@ -93,8 +93,13 @@ def _sha(path: str) -> str:
     return h.hexdigest()
 
 
-def _tree(root: str) -> Tuple[Dict[str, Tuple[int, str]], Dict[str, Optional[str]]]:
-    """{relpath: (size, sha)} for files, {relpath: target} for links; never follows links."""
+def _tree(root: str, skipped: Optional[set] = None
+          ) -> Tuple[Dict[str, Tuple[int, str]], Dict[str, Optional[str]]]:
+    """{relpath: (size, sha)} for files, {relpath: target} for links; never
+    follows links. A file the link catalogue says is not safe to read (an
+    online-only file, an app alias) is not hashed: its relpath goes into
+    ``skipped`` (0.10.61), matching what copy-first left out."""
+    from . import _linkkinds
     files: Dict[str, Tuple[int, str]] = {}
     links: Dict[str, Optional[str]] = {}
     if _is_link(root):
@@ -112,7 +117,12 @@ def _tree(root: str) -> Tuple[Dict[str, Tuple[int, str]], Dict[str, Optional[str
                 elif e.is_dir(follow_symlinks=False):
                     stack.append(e.path)
                 else:
-                    files[rel] = (e.stat(follow_symlinks=False).st_size, _sha(e.path))
+                    st = e.stat(follow_symlinks=False)
+                    if not _linkkinds.classify_stat(st).contents_safe:
+                        if skipped is not None:
+                            skipped.add(rel)
+                        continue
+                    files[rel] = (st.st_size, _sha(e.path))
     return files, links
 
 
@@ -149,10 +159,13 @@ def verify_entry(batch_path: str, entry: Dict[str, Any]) -> Tuple[bool, str]:
         # 0.10.58: the record holds each file's hash, size and time as copied;
         # verify the stored item against it, so a damaged copy cannot block
         # (or fake) the check.
+        skipped: set = set()
         try:
-            s_files, s_links = _tree(stored)
+            s_files, s_links = _tree(stored, skipped)
         except OSError as exc:
             return False, "%s: unreadable (%s)" % (name, exc)
+        if skipped != {p.get("path") for p in (rec.get("not_copied") or [])}:
+            return False, "%s: the files left uncopied (online-only, aliases) changed" % name
         if s_files != {k: (v.get("size"), v.get("sha256")) for k, v in index.items()}:
             return False, "%s: the stored files differ from the record" % name
         for rel, v in index.items():
@@ -167,8 +180,11 @@ def verify_entry(batch_path: str, entry: Dict[str, Any]) -> Tuple[bool, str]:
         if not rec.get("path") or not os.path.lexists(copy):
             return False, "%s: the copy is missing" % name
         try:
-            s_files, s_links = _tree(stored)
+            skipped = set()
+            s_files, s_links = _tree(stored, skipped)
             c_files, _ = _tree(copy)
+            for rel in skipped:
+                c_files.pop(rel, None)
         except OSError as exc:
             return False, "%s: unreadable (%s)" % (name, exc)
         if s_files != c_files:
@@ -417,12 +433,22 @@ def settle(store, *, now: Optional[datetime.datetime] = None,
         try:
             lock = exclusive_lock(os.path.join(store_root, LOCK_NAME), timeout=timeout)
             lock.__enter__()
-        except (LockTimeoutError, OSError):
+        except LockTimeoutError:
             for f in group:
                 report.outcomes.append(SettleOutcome(f.folder_name, "busy", "the store is being settled elsewhere"))
             continue
+        except OSError as exc:              # 0.10.61: not "busy" -- the lock could not be taken at all
+            for f in group:
+                report.outcomes.append(SettleOutcome(f.folder_name, "error", "cannot lock the store: %s" % exc))
+            continue
         try:
             for f in group:
+                # 0.10.61: re-read under the lock -- recovery or acknowledge may
+                # have written since the batch was listed, and saving the stale
+                # copy would erase what they recorded.
+                fresh = _read_manifest(f.folder_path)
+                if fresh is not None:
+                    f.manifest = fresh
                 manifest, size = f.manifest, _copy_bytes(f.manifest)
                 st = _status(manifest)
                 if st in ("released", "none", "acknowledged"):
@@ -489,17 +515,35 @@ def acknowledge(store, folder_name: str, now: Optional[datetime.datetime] = None
     folder = store.get_folder(folder_name)
     if not folder or not folder.manifest:
         return False
-    manifest = folder.manifest
-    recs = [e["copy_first"] for e in _copy_entries(manifest)]
-    if not any(r.get("settle_flag") for r in recs):
-        return False
-    for r in recs:
-        flag = r.pop("settle_flag", None)
-        if flag:
-            r["settle_acknowledged_at"] = _iso(now)
-            r["settle_acknowledged_flag"] = flag
-    store._save_manifest(manifest, os.path.join(folder.folder_path, "manifest.json"))
+    with manifest_lock(os.path.dirname(folder.folder_path)):     # 0.10.61
+        manifest = _read_manifest(folder.folder_path) or folder.manifest
+        recs = [e["copy_first"] for e in _copy_entries(manifest)]
+        if not any(r.get("settle_flag") for r in recs):
+            return False
+        for r in recs:
+            flag = r.pop("settle_flag", None)
+            if flag:
+                r["settle_acknowledged_at"] = _iso(now)
+                r["settle_acknowledged_flag"] = flag
+        store._save_manifest(manifest, os.path.join(folder.folder_path, "manifest.json"))
     return True
+
+
+def _read_manifest(batch_path: str) -> Optional[Dict[str, Any]]:
+    import json
+    try:
+        with open(os.path.join(batch_path, "manifest.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def manifest_lock(store_root: str, timeout: float = 10.0):
+    """The store's settle lock, for any read-modify-write of a manifest
+    (recovery marks, acknowledge). 0.10.61: settle held it, the others did
+    not, so a recovery during settle could lose its recovered_at."""
+    from dazzle_filekit.locking import exclusive_lock
+    return exclusive_lock(os.path.join(store_root, LOCK_NAME), timeout=timeout)
 
 
 def flag_reason(manifest: Optional[Dict[str, Any]]) -> Optional[str]:

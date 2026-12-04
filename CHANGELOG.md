@@ -8,6 +8,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 
 This repository is the standalone home of the library, extracted from the dazzlecmd monorepo at v0.8.55 (2026-06-24). Commit history through 0.8.55 lives in the [dazzlecmd](https://github.com/DazzleTools/dazzlecmd) repository's git log (under `packages/dazzlecmd-lib/`); this CHANGELOG and all subsequent history continue here.
 
+## [0.10.61-alpha] - 2026-12-04
+
+### Fixed
+- **Recovering a folder with read-only files across drives no longer fails halfway.** A cross-drive recovery copies the folder back, then removes the stored copy; that removal stopped at the first read-only file (a git repository's objects are read-only), so the recovery reported an error with the stored copy half-removed. The cleanup of a failed staging copy had the same flaw. Both now use one removal helper that clears read-only flags and refuses to remove a link as a folder.
+- **copy-first and settle no longer read an online-only file inside a folder.** 0.10.53 kept copy-first from reading an online-only OneDrive file or an app alias, but only when that file was deleted on its own; inside a deleted folder it was still copied (which downloads it), and settle hashed it. Both folder walks now ask the link catalogue: such a file is not copied, is listed in the copy's record as not copied, moves into the trash with its folder, and settle checks the same set.
+- **A recovery during settle no longer loses its record.** Settle took a lock, but recovery and `acknowledge` rewrote manifests without it, so settle could save an older copy over a recovery's `recovered_at`. Every manifest read-modify-write now takes the store's lock, and settle re-reads each manifest after taking it. A store whose lock cannot be taken at all is now reported as an error, not as "busy".
+
 ## [0.10.60-alpha] - 2026-12-02
 
 ### Added

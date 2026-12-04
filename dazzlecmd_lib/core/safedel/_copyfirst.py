@@ -170,7 +170,8 @@ def _sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def _copy_tree(src: str, dst: str, index: Optional[Dict[str, Dict[str, Any]]] = None
+def _copy_tree(src: str, dst: str, index: Optional[Dict[str, Dict[str, Any]]] = None,
+               skipped: Optional[List[Dict[str, str]]] = None
                ) -> Tuple[int, int, List[Dict[str, str]]]:
     """Copy the tree at ``src`` to ``dst`` and verify each file as it lands.
 
@@ -192,7 +193,7 @@ def _copy_tree(src: str, dst: str, index: Optional[Dict[str, Dict[str, Any]]] = 
         s_dir, d_dir, rel = stack.pop()
         for entry in os.scandir(s_dir):
             try:
-                st = _copy_one_entry(entry, d_dir, rel, stack, links, index)
+                st = _copy_one_entry(entry, d_dir, rel, stack, links, index, skipped)
             except _ItemFailed:
                 raise
             except Exception as exc:
@@ -213,7 +214,7 @@ class _ItemFailed(OSError):
     """copy-first failed on one named item inside a folder."""
 
 
-def _copy_one_entry(entry, d_dir, rel, stack, links, index=None):
+def _copy_one_entry(entry, d_dir, rel, stack, links, index=None, skipped=None):
     """Copy (or record) one directory entry; returns its stat when a file was
     copied and verified, else None."""
     s_path = entry.path
@@ -240,6 +241,15 @@ def _copy_one_entry(entry, d_dir, rel, stack, links, index=None):
     if stat.S_ISDIR(st.st_mode):
         os.mkdir(d_path)
         stack.append((s_path, d_path, r_path))
+        return None
+    # 0.10.61: a file inside a folder is checked against the link catalogue
+    # too -- an online-only file would download when read, an app alias cannot
+    # be opened. It is not copied; it is recorded, and moves with its folder.
+    from . import _linkkinds
+    kind = _linkkinds.classify_stat(st)
+    if not kind.contents_safe:
+        if skipped is not None:
+            skipped.append({"path": r_path, "why": kind.why_not_read})
         return None
     shutil.copy2(s_path, d_path)
     if _sha256(s_path) != _sha256(d_path):
@@ -273,9 +283,10 @@ def copy_first(path: str, dest: str, is_dir: bool) -> Dict[str, Any]:
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     links: List[Dict[str, str]] = []
     index: Dict[str, Dict[str, Any]] = {}
+    not_copied: List[Dict[str, str]] = []
     try:
         if is_dir:
-            files, total, links = _copy_tree(path, dest, index)
+            files, total, links = _copy_tree(path, dest, index, not_copied)
         else:
             shutil.copy2(path, dest)
             if _sha256(path) != _sha256(dest):
@@ -298,6 +309,8 @@ def copy_first(path: str, dest: str, is_dir: bool) -> Dict[str, Any]:
     # 0.10.58: each copied file's hash, size and times as copied, so settle
     # can verify the stored item against the record (not only the copy).
     record["file_index"] = index
+    if not_copied:
+        record["not_copied"] = not_copied
     return record
 
 

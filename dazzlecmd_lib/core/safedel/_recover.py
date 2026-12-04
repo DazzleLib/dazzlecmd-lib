@@ -141,16 +141,20 @@ def _mark_recovered(folder: TrashFolder, entries_and_targets) -> None:
     path = os.path.join(folder.folder_path, "manifest.json")
     try:
         import json as _json
-        with open(path, "r", encoding="utf-8") as fh:
-            manifest = _json.load(fh)
-        now = _dt.datetime.now().isoformat(timespec="seconds")
-        done = {e.original_path: t for e, t in entries_and_targets}
-        for e_dict in manifest.get("entries", []):
-            if e_dict.get("original_path") in done:
-                e_dict["recovered_at"] = now
-                e_dict["recovered_to"] = done[e_dict["original_path"]]
-        from dazzle_filekit.operations import atomic_write_json
-        atomic_write_json(path, manifest, indent=2, default=str)
+        from ._settle import manifest_lock
+        # 0.10.61: under the store's settle lock, so a settle running at the
+        # same time cannot overwrite this mark with a stale manifest.
+        with manifest_lock(os.path.dirname(folder.folder_path)):
+            with open(path, "r", encoding="utf-8") as fh:
+                manifest = _json.load(fh)
+            now = _dt.datetime.now().isoformat(timespec="seconds")
+            done = {e.original_path: t for e, t in entries_and_targets}
+            for e_dict in manifest.get("entries", []):
+                if e_dict.get("original_path") in done:
+                    e_dict["recovered_at"] = now
+                    e_dict["recovered_to"] = done[e_dict["original_path"]]
+            from dazzle_filekit.operations import atomic_write_json
+            atomic_write_json(path, manifest, indent=2, default=str)
         for e, _t in entries_and_targets:
             e.recovered_at = now
     except Exception as exc:  # noqa: BLE001 -- a bookkeeping write never fails a recovery
@@ -503,7 +507,10 @@ def _move_back(content_path: str, target: str) -> str:
     if os.path.isdir(content_path) and not os.path.islink(content_path):
         from dazzle_filekit.operations import copy_tree_preserving_links
         copy_tree_preserving_links(content_path, target)
-        shutil.rmtree(content_path)
+        # 0.10.61: clears read-only flags (a git folder's objects); a bare
+        # rmtree stopped at the first one and left the stored copy half-removed.
+        from ._platform import remove_tree_clearing_readonly
+        remove_tree_clearing_readonly(content_path)
     else:
         shutil.copy2(content_path, target)
         os.unlink(content_path)

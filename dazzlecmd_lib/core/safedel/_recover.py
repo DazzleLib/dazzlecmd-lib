@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from ._store import TrashFolder, TrashStore, TrashEntry
+from ._store import CONTENT_LAYOUT, TrashFolder, TrashStore, TrashEntry
 from ._timepattern import resolve_time_args, parse_folder_datetime
 from ._zones import (
     Zone,
@@ -138,23 +138,22 @@ def _mark_recovered(folder: TrashFolder, entries_and_targets) -> None:
     import datetime as _dt
     if not entries_and_targets:
         return
-    path = os.path.join(folder.folder_path, "manifest.json")
+    from . import _manifest
+    path = _manifest.manifest_path(folder.folder_path)
     try:
-        import json as _json
-        from ._settle import manifest_lock
-        # 0.10.61: under the store's settle lock, so a settle running at the
-        # same time cannot overwrite this mark with a stale manifest.
-        with manifest_lock(os.path.dirname(folder.folder_path)):
-            with open(path, "r", encoding="utf-8") as fh:
-                manifest = _json.load(fh)
-            now = _dt.datetime.now().isoformat(timespec="seconds")
-            done = {e.original_path: t for e, t in entries_and_targets}
+        now = _dt.datetime.now().isoformat(timespec="seconds")
+        done = {e.original_path: t for e, t in entries_and_targets}
+
+        def mark(manifest):
             for e_dict in manifest.get("entries", []):
                 if e_dict.get("original_path") in done:
                     e_dict["recovered_at"] = now
                     e_dict["recovered_to"] = done[e_dict["original_path"]]
-            from dazzle_filekit.operations import atomic_write_json
-            atomic_write_json(path, manifest, indent=2, default=str)
+
+        # 0.10.61: under the store's lock, so a settle running at the same
+        # time cannot overwrite this mark with a stale manifest; 0.10.62:
+        # through the manifest module's locked update.
+        _manifest.update(folder.folder_path, mark)
         for e, _t in entries_and_targets:
             e.recovered_at = now
     except Exception as exc:  # noqa: BLE001 -- a bookkeeping write never fails a recovery
@@ -190,6 +189,9 @@ def _remove_recovered_folder(store: TrashStore, folder: TrashFolder
         return (f"{len(left)} item(s) are still in it "
                 f"(first: {left[0]})")
     if not store.remove_folder(folder.folder_name, folder.folder_path):
+        busy = getattr(store, "last_remove_error", None)
+        if busy:
+            return busy
         leftover = getattr(store, "last_remove_leftover", None)
         if leftover:
             return (f"it could not be fully removed; what is left was renamed "
@@ -397,7 +399,7 @@ def _recover_folder_entries(
     return recovered, errors
 
 
-_LINK_ENTRY_TYPES = ("symlink_file", "symlink_dir", "junction", "broken_link")
+from ._classifier import LINK_FILE_TYPE_NAMES as _LINK_ENTRY_TYPES
 
 
 def _content_parts(entry: TrashEntry) -> List[str]:
@@ -420,7 +422,8 @@ def _batch_relpath(folder: TrashFolder, entry: TrashEntry) -> Optional[List[str]
     before 0.10.39) or an entry with nothing under ``content/``."""
     layout = (folder.manifest or {}).get("content_layout")
     parts = _content_parts(entry)
-    if layout != "common-base-v1" or len(parts) < 2 or parts[0] != "content":
+    from . import _manifest
+    if layout != CONTENT_LAYOUT or len(parts) < 2 or parts[0] != _manifest.CONTENT_DIR:
         return None
     return parts[1:]
 
@@ -513,7 +516,10 @@ def _move_back(content_path: str, target: str) -> str:
         remove_tree_clearing_readonly(content_path)
     else:
         shutil.copy2(content_path, target)
-        os.unlink(content_path)
+        # 0.10.62: a read-only stored file (a git object) failed a bare unlink
+        # after it had already been restored.
+        from ._platform import remove_file_clearing_readonly
+        remove_file_clearing_readonly(content_path)
     return "copy"
 
 
@@ -583,8 +589,7 @@ def _never_staged(entry: TrashEntry) -> bool:
     return (
         entry.content_path is None
         and entry.content_preserved
-        and entry.file_type not in ("symlink_file", "symlink_dir", "junction",
-                                    "broken_link")
+        and entry.file_type not in _LINK_ENTRY_TYPES
     )
 
 
@@ -821,7 +826,7 @@ def _recover_entry(
             print(f"    Link target: {entry.link_target}")
         if content_path and os.path.exists(content_path):
             print(f"    Content: available")
-        elif entry.file_type in ("symlink_file", "symlink_dir", "junction", "broken_link"):
+        elif entry.file_type in _LINK_ENTRY_TYPES:
             print(f"    Content: link metadata (target={entry.link_target})")
         else:
             print(f"    Content: NOT available")
@@ -1016,7 +1021,9 @@ def cmd_clean(
             print(f"  Deleted: {name}")
             cleaned += 1
         else:
-            print(f"  ERROR: Failed to delete {name}", file=sys.stderr)
+            why = getattr(store, "last_remove_error", None)
+            print(f"  ERROR: Failed to delete {name}" + (f": {why}" if why else ""),
+                  file=sys.stderr)
             failed += 1
 
     print(f"\n  Cleaned: {cleaned}, Skipped: {skipped}"
@@ -1108,16 +1115,8 @@ def cmd_status(store: TrashStore) -> int:
 # -- Helpers --
 
 
-def _format_size(size_bytes: int) -> str:
-    """Format bytes to human-readable string."""
-    if size_bytes < 1024:
-        return f"{size_bytes} bytes"
-    elif size_bytes < 1024 * 1024:
-        return f"{size_bytes / 1024:.1f} KB"
-    elif size_bytes < 1024 * 1024 * 1024:
-        return f"{size_bytes / (1024 * 1024):.1f} MB"
-    else:
-        return f"{size_bytes / (1024 * 1024 * 1024):.1f} GB"
+# 0.10.62: the one byte formatter (this was an identical second copy).
+from ._copyfirst import format_bytes as _format_size  # noqa: E402
 
 
 def _folder_to_json(

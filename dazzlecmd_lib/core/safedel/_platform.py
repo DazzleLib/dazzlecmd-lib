@@ -301,21 +301,13 @@ def _stage_regular(
         )
 
 
-def _make_writable_and_retry(func, target, exc):
-    """rmtree error handler: clear the read-only flag and try once more; if
-    that cannot be done, raise the original error (never swallow it)."""
-    try:
-        os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
-    except OSError:
-        raise exc if isinstance(exc, BaseException) else exc[1]
-    func(target)
-
-
 def remove_tree_clearing_readonly(path: str) -> None:
     """Remove the folder ``path`` and everything in it, clearing read-only
     flags as it goes (git object files are read-only). Refuses a link at the
     root, and never enters a link inside (shutil.rmtree does not follow
-    symlinks or, on Windows, junctions). Raises OSError naming what is left.
+    symlinks or, on Windows, junctions). Removes everything it can, then
+    raises OSError naming what is left (0.10.62: it stopped at the first
+    failure, so what was removed depended on the order of the files).
 
     0.10.61: the one helper for safedel's tree removals. Two sites used a
     bare shutil.rmtree and stopped at the first read-only file -- a
@@ -326,10 +318,46 @@ def remove_tree_clearing_readonly(path: str) -> None:
     if os.path.islink(path) or (
             getattr(os.lstat(path), "st_file_attributes", 0) & 0x400):
         raise OSError("refusing to remove a link as a tree: %s" % path)
+    failed: List[str] = []
+
+    def retry_writable(func, target, exc):
+        err = exc if isinstance(exc, BaseException) else exc[1]
+        try:
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+            func(target)
+        except OSError as again:
+            if os.path.lexists(target):
+                failed.append("%s (%s)" % (target, getattr(err, "strerror", None) or again))
+
     if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=_make_writable_and_retry)
+        shutil.rmtree(path, onexc=retry_writable)
     else:
-        shutil.rmtree(path, onerror=_make_writable_and_retry)
+        shutil.rmtree(path, onerror=retry_writable)
+    if os.path.lexists(path):
+        files = [f for f in failed if not f.startswith(path + " (")]
+        raise OSError("could not remove %d item(s) under %s; first: %s"
+                      % (len(files) or 1, path, (files or failed or [path])[0]))
+
+
+def remove_file_clearing_readonly(path: str) -> None:
+    """Remove one file (or a file symlink), clearing its read-only flag if
+    that is what stops it. Raises the original error when clearing the flag
+    does not help.
+
+    0.10.62: the one helper for safedel's single-file removals, the partner
+    of remove_tree_clearing_readonly. These two are the only places in
+    safedel that call shutil.rmtree or os.chmod (2026-12-04 duplication
+    review). A cross-drive recovery of a lone read-only file used a bare
+    os.unlink and failed after the file was already restored.
+    """
+    try:
+        os.unlink(path)
+    except PermissionError as exc:
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            raise exc
+        os.unlink(path)
 
 
 def _discard_partial_copy(dest_path: str) -> Optional[str]:
@@ -348,11 +376,7 @@ def _discard_partial_copy(dest_path: str) -> Optional[str]:
         elif os.path.isdir(dest_path):
             remove_tree_clearing_readonly(dest_path)
         else:
-            try:
-                os.unlink(dest_path)
-            except PermissionError:
-                os.chmod(dest_path, stat.S_IWRITE | stat.S_IREAD)
-                os.unlink(dest_path)
+            remove_file_clearing_readonly(dest_path)
     except OSError as e:
         return f"Partial copy left in trash at {dest_path}: {e}"
     return None
@@ -376,7 +400,7 @@ def safe_delete(path: str, classification: Classification) -> DeleteResult:
 
     try:
         if method == DeleteMethod.UNLINK:
-            _safe_unlink(path)
+            remove_file_clearing_readonly(path)
             return DeleteResult(
                 success=True, path=path, method_used="os.unlink"
             )
@@ -395,7 +419,7 @@ def safe_delete(path: str, classification: Classification) -> DeleteResult:
                     "SAFETY OVERRIDE: rmtree was requested on a symlink. "
                     "Using unlink instead to prevent target traversal."
                 )
-                _safe_unlink(path)
+                remove_file_clearing_readonly(path)
                 return DeleteResult(
                     success=True, path=path,
                     method_used="os.unlink (safety override)",
@@ -420,7 +444,9 @@ def safe_delete(path: str, classification: Classification) -> DeleteResult:
                 except (AttributeError, OSError):
                     pass
 
-            shutil.rmtree(path, onerror=_rmtree_error_handler)
+            # 0.10.62: this used a handler that swallowed a file it could not
+            # remove and reported success; now the failure names the file.
+            remove_tree_clearing_readonly(path)
             return DeleteResult(
                 success=True, path=path, method_used="shutil.rmtree"
             )
@@ -438,30 +464,6 @@ def safe_delete(path: str, classification: Classification) -> DeleteResult:
             error=str(e),
             warnings=warnings,
         )
-
-
-def _safe_unlink(path: str) -> None:
-    """Unlink a file, handling readonly files by clearing the flag first."""
-    try:
-        os.unlink(path)
-    except PermissionError:
-        # Try clearing readonly flag and retry
-        try:
-            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-            os.unlink(path)
-        except OSError:
-            raise  # Re-raise the original if chmod didn't help
-
-
-def _rmtree_error_handler(func, path, exc_info):
-    """Error handler for shutil.rmtree that handles readonly files."""
-    # If the error is due to readonly, clear the flag and retry
-    if isinstance(exc_info[1], PermissionError):
-        try:
-            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-            func(path)
-        except OSError:
-            pass  # Give up on this file
 
 
 def get_trash_dir() -> str:
@@ -494,13 +496,26 @@ def check_disk_space(trash_dir: str, required_bytes: int) -> Optional[str]:
     Returns:
         None if OK, or a warning string if space is low.
     """
-    from dazzle_filekit.utils.disk import check_disk_space as fk_check
-    has_space, _, _, message = fk_check(
+    return disk_space_state(trash_dir, required_bytes)[1]
+
+
+def disk_space_state(trash_dir: str, required_bytes: int):
+    """``("ok", None)``, ``("short", message)`` or ``("unknown", message)``.
+
+    0.10.62: filekit's check_disk_space answers has_space=False both when
+    the drive is short and when it could not look (its OSError branch, whose
+    message begins "Cannot check disk space"). Treating the second as the
+    first turned copy-first off whenever the check failed.
+    """
+    from dazzle_filekit.utils import disk as fk_disk
+    has_space, _, _, message = fk_disk.check_disk_space(
         trash_dir, required_bytes, safety_margin=0.1
     )
-    if not has_space:
-        return message
-    return None
+    if has_space:
+        return "ok", None
+    if str(message).startswith("Cannot check disk space"):
+        return "unknown", message
+    return "short", message
 
 
 def calculate_size(paths: List[str]) -> int:

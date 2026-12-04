@@ -35,11 +35,8 @@ Rules (each pinned by tests/test_core_safedel_settle.py):
   without ``released_at`` finishes the removal.
 """
 import datetime
-import hashlib
 import os
-import shutil
 import stat
-import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -47,14 +44,14 @@ from typing import Any, Dict, List, Optional, Tuple
 DEFAULT_WINDOW_HOURS = 24.0
 LAZY_CAP_SECONDS = 2.0
 LAZY_MAX_BYTES = 50 * 1024 * 1024
-LOCK_NAME = ".settle.lock"
-COPY_DIR = "copy-first"
+from ._manifest import COPY_DIR, LOCK_NAME  # noqa: E402,F401  (0.10.62: one home; LOCK_NAME re-exported)
+from . import _manifest  # noqa: E402
 
 
 @dataclass
 class SettleOutcome:
     folder: str
-    state: str          # released | flagged | not-due | deferred-too-big | deferred-cap | busy
+    state: str          # released | flagged | not-due | deferred-too-big | deferred-cap | busy | gone | error
     reason: str = ""
     bytes: int = 0
 
@@ -86,11 +83,10 @@ def _target(path: str) -> Optional[str]:
 
 
 def _sha(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    """copy-first's SHA-256 (0.10.62: this was a second copy of it). Kept as
+    a name of its own so settle's reads can be observed separately."""
+    from ._copyfirst import _sha256
+    return _sha256(path)
 
 
 def _tree(root: str, skipped: Optional[set] = None
@@ -217,11 +213,6 @@ def _links_inside(root: str) -> List[str]:
     return found
 
 
-def _writable_and_retry(func, target, _exc):
-    os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
-    func(target)
-
-
 def _remove_copy_dir(batch_path: str) -> None:
     cf = os.path.join(batch_path, COPY_DIR)
     if not os.path.lexists(cf):
@@ -235,10 +226,10 @@ def _remove_copy_dir(batch_path: str) -> None:
     inside = _links_inside(cf)
     if inside:
         raise OSError("refusing: %s holds a link (%s)" % (cf, inside[0]))
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(cf, onexc=_writable_and_retry)
-    else:
-        shutil.rmtree(cf, onerror=_writable_and_retry)
+    # 0.10.62: the shared remover (its own handler lost the original error
+    # when clearing the read-only flag failed).
+    from ._platform import remove_tree_clearing_readonly
+    remove_tree_clearing_readonly(cf)
 
 
 def _copy_entries(manifest: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -250,23 +241,22 @@ def _iso(now: datetime.datetime) -> str:
 
 
 def _release(store, folder, manifest: Dict[str, Any], now: datetime.datetime) -> None:
-    mpath = os.path.join(folder.folder_path, "manifest.json")
     for e in _copy_entries(manifest):
         e["copy_first"]["release_intent"] = _iso(now)
-    store._save_manifest(manifest, mpath)
+    _manifest.write(folder.folder_path, manifest)
     _remove_copy_dir(folder.folder_path)
     for e in _copy_entries(manifest):
         rec = e["copy_first"]
         rec.pop("release_intent", None)
         rec["released_at"] = _iso(now)
         rec["verified"] = True
-    store._save_manifest(manifest, mpath)
+    _manifest.write(folder.folder_path, manifest)
 
 
 def _flag(store, folder, manifest: Dict[str, Any], reason: str, now: datetime.datetime) -> None:
     for e in _copy_entries(manifest):
         e["copy_first"]["settle_flag"] = {"at": _iso(now), "reason": reason}
-    store._save_manifest(manifest, os.path.join(folder.folder_path, "manifest.json"))
+    _manifest.write(folder.folder_path, manifest)
 
 
 # -- the run ------------------------------------------------------------------
@@ -317,12 +307,16 @@ def ramp_start(store_root: str, now: datetime.datetime, create: bool = True) -> 
     """The day this store's ramp began, recorded once in the store root."""
     path = os.path.join(store_root, RAMP_FILE)
     try:
-        return datetime.datetime.fromisoformat(open(path, encoding="utf-8").read().strip())
+        with open(path, encoding="utf-8") as fh:
+            return datetime.datetime.fromisoformat(fh.read().strip())
     except (OSError, ValueError):
         if create and os.path.isdir(store_root):
+            # 0.10.62: written atomically (a crash mid-write left an empty
+            # file, which reads as "no ramp yet" and restarts it), and the
+            # read above now closes its file.
+            from dazzle_filekit import operations as fk_ops
             try:
-                with open(path, "w", encoding="utf-8") as fh:
-                    fh.write(_iso(now))
+                fk_ops.atomic_write_text(path, _iso(now))
             except OSError:
                 pass
         return now
@@ -410,7 +404,7 @@ def settle(store, *, now: Optional[datetime.datetime] = None,
     ``lazy`` is the automatic pass from an ordinary command: it never waits
     for the lock, applies the time cap and the size ceiling by default.
     """
-    from dazzle_filekit.locking import LockTimeoutError, exclusive_lock
+    from dazzle_filekit.locking import LockTimeoutError
     now = now or datetime.datetime.now(datetime.timezone.utc)
     settings = settings or ramp_settings()
     if lazy:
@@ -431,7 +425,7 @@ def settle(store, *, now: Optional[datetime.datetime] = None,
     for store_root, group in by_store.items():
         group.sort(key=lambda f: _copy_bytes(f.manifest))
         try:
-            lock = exclusive_lock(os.path.join(store_root, LOCK_NAME), timeout=timeout)
+            lock = _manifest.store_lock(store_root, timeout=timeout)
             lock.__enter__()
         except LockTimeoutError:
             for f in group:
@@ -446,53 +440,68 @@ def settle(store, *, now: Optional[datetime.datetime] = None,
                 # 0.10.61: re-read under the lock -- recovery or acknowledge may
                 # have written since the batch was listed, and saving the stale
                 # copy would erase what they recorded.
-                fresh = _read_manifest(f.folder_path)
-                if fresh is not None:
-                    f.manifest = fresh
-                manifest, size = f.manifest, _copy_bytes(f.manifest)
-                st = _status(manifest)
-                if st in ("released", "none", "acknowledged"):
+                fresh = _manifest.read_or_none(f.folder_path)
+                if fresh is None:
+                    # 0.10.62: removed (cleaned, recovered) since it was listed.
+                    # Carrying on with the stale copy recreated the batch.
+                    report.outcomes.append(SettleOutcome(f.folder_name, "gone", "removed since it was listed"))
                     continue
-                if st == "flagged":
-                    report.outcomes.append(SettleOutcome(f.folder_name, "flagged", "already flagged; waiting for a person", size))
-                    continue
-                if f.state != "complete":
-                    continue
-                if st == "intent":                          # an interrupted release
-                    if not dry_run:
-                        _release(store, f, manifest, now)
-                    report.outcomes.append(SettleOutcome(f.folder_name, "released", "finished an interrupted release", size))
-                    continue
-                if now < release_time(f, manifest, window_hours, settings, now):
-                    report.outcomes.append(SettleOutcome(f.folder_name, "not-due", "", size))
-                    continue
-                if handled and cap_seconds is not None and clock() - start > cap_seconds:
-                    report.outcomes.append(SettleOutcome(f.folder_name, "deferred-cap", "the time cap ran out", size))
-                    continue
-                if max_bytes is not None and size > max_bytes:
-                    report.outcomes.append(SettleOutcome(f.folder_name, "deferred-too-big",
-                                                         "larger than the automatic pass takes; run dz safedel settle", size))
-                    continue
-                handled += 1
-                reasons = [why for ok, why in (verify_entry(f.folder_path, e) for e in _copy_entries(manifest)) if not ok]
-                if reasons:
-                    if not dry_run:
-                        _flag(store, f, manifest, "; ".join(reasons), now)
-                    report.outcomes.append(SettleOutcome(f.folder_name, "flagged", "; ".join(reasons), size))
-                    continue
-                if dry_run:
-                    report.outcomes.append(SettleOutcome(f.folder_name, "released", "would release", size))
-                    continue
+                f.manifest = fresh
                 try:
-                    _release(store, f, manifest, now)
-                except OSError as exc:
-                    _flag(store, f, manifest, str(exc), now)
-                    report.outcomes.append(SettleOutcome(f.folder_name, "flagged", str(exc), size))
-                    continue
-                report.outcomes.append(SettleOutcome(f.folder_name, "released", "", size))
+                    handled = _settle_one(store, f, report, now, window_hours, settings,
+                                          dry_run, cap_seconds, max_bytes, clock, start, handled)
+                except Exception as exc:  # noqa: BLE001 -- one batch never stops the rest
+                    report.outcomes.append(SettleOutcome(f.folder_name, "error", "%s: %s" % (type(exc).__name__, exc)))
         finally:
             lock.__exit__(None, None, None)
     return report
+
+
+def _settle_one(store, f, report, now, window_hours, settings, dry_run,
+                cap_seconds, max_bytes, clock, start, handled) -> int:
+    """One batch, under the lock. Returns the updated handled count."""
+    manifest, size = f.manifest, _copy_bytes(f.manifest)
+    st = _status(manifest)
+    if st in ("released", "none", "acknowledged"):
+        return handled
+    if st == "flagged":
+        report.outcomes.append(SettleOutcome(f.folder_name, "flagged", "already flagged; waiting for a person", size))
+        return handled
+    if f.state != "complete":
+        return handled
+    if st == "intent":                          # an interrupted release
+        if not dry_run:
+            _release(store, f, manifest, now)
+        report.outcomes.append(SettleOutcome(f.folder_name, "released", "finished an interrupted release", size))
+        return handled
+    if now < release_time(f, manifest, window_hours, settings, now):
+        report.outcomes.append(SettleOutcome(f.folder_name, "not-due", "", size))
+        return handled
+    if handled and cap_seconds is not None and clock() - start > cap_seconds:
+        report.outcomes.append(SettleOutcome(f.folder_name, "deferred-cap", "the time cap ran out", size))
+        return handled
+    if max_bytes is not None and size > max_bytes:
+        report.outcomes.append(SettleOutcome(f.folder_name, "deferred-too-big",
+                                             "larger than the automatic pass takes; run dz safedel settle", size))
+        return handled
+    handled += 1
+    reasons = [why for ok, why in (verify_entry(f.folder_path, e) for e in _copy_entries(manifest)) if not ok]
+    if reasons:
+        if not dry_run:
+            _flag(store, f, manifest, "; ".join(reasons), now)
+        report.outcomes.append(SettleOutcome(f.folder_name, "flagged", "; ".join(reasons), size))
+        return handled
+    if dry_run:
+        report.outcomes.append(SettleOutcome(f.folder_name, "released", "would release", size))
+        return handled
+    try:
+        _release(store, f, manifest, now)
+    except OSError as exc:
+        _flag(store, f, manifest, str(exc), now)
+        report.outcomes.append(SettleOutcome(f.folder_name, "flagged", str(exc), size))
+        return handled
+    report.outcomes.append(SettleOutcome(f.folder_name, "released", "", size))
+    return handled
 
 
 # -- the person's controls (0.10.60) -------------------------------------------
@@ -515,8 +524,7 @@ def acknowledge(store, folder_name: str, now: Optional[datetime.datetime] = None
     folder = store.get_folder(folder_name)
     if not folder or not folder.manifest:
         return False
-    with manifest_lock(os.path.dirname(folder.folder_path)):     # 0.10.61
-        manifest = _read_manifest(folder.folder_path) or folder.manifest
+    def clear_flags(manifest: Dict[str, Any]) -> bool:
         recs = [e["copy_first"] for e in _copy_entries(manifest)]
         if not any(r.get("settle_flag") for r in recs):
             return False
@@ -525,25 +533,11 @@ def acknowledge(store, folder_name: str, now: Optional[datetime.datetime] = None
             if flag:
                 r["settle_acknowledged_at"] = _iso(now)
                 r["settle_acknowledged_flag"] = flag
-        store._save_manifest(manifest, os.path.join(folder.folder_path, "manifest.json"))
-    return True
+        return True
 
-
-def _read_manifest(batch_path: str) -> Optional[Dict[str, Any]]:
-    import json
-    try:
-        with open(os.path.join(batch_path, "manifest.json"), encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return None
-
-
-def manifest_lock(store_root: str, timeout: float = 10.0):
-    """The store's settle lock, for any read-modify-write of a manifest
-    (recovery marks, acknowledge). 0.10.61: settle held it, the others did
-    not, so a recovery during settle could lose its recovered_at."""
-    from dazzle_filekit.locking import exclusive_lock
-    return exclusive_lock(os.path.join(store_root, LOCK_NAME), timeout=timeout)
+    # Under the store's lock with a re-read (0.10.61), through the manifest
+    # module's update (0.10.62).
+    return bool(_manifest.update(folder.folder_path, clear_flags))
 
 
 def flag_reason(manifest: Optional[Dict[str, Any]]) -> Optional[str]:

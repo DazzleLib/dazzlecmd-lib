@@ -164,10 +164,10 @@ def save_default_config(config_path: Optional[str] = None) -> str:
     if os.path.exists(config_path):
         return config_path
 
-    os.makedirs(os.path.dirname(config_path), exist_ok=True)
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(DEFAULT_CONFIG, f, indent=4)
-        f.write("\n")
+    # 0.10.62: atomic, so an interrupted write never leaves a half-written
+    # config that load_config would silently replace with the defaults.
+    from dazzle_filekit.operations import atomic_write_text
+    atomic_write_text(config_path, json.dumps(DEFAULT_CONFIG, indent=4) + "\n")
     return config_path
 
 
@@ -273,7 +273,10 @@ def get_zone_warnings(
     file_type = meta.get("file_type", "")
     link_target = meta.get("link_target", "")
 
-    if file_type in ("symlink", "junction") and link_target:
+    # 0.10.62: the shared list; this tested "symlink", which no manifest
+    # holds, so the warning never fired for a symlink.
+    from ._classifier import LINK_FILE_TYPE_NAMES
+    if file_type in LINK_FILE_TYPE_NAMES and link_target:
         warnings.append(
             f"File type was: {file_type} -> {link_target}"
         )

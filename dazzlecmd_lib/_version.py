@@ -18,14 +18,14 @@ Version levels:
 # Version components - edit these for version bumps
 MAJOR = 0
 MINOR = 10
-PATCH = 61
+PATCH = 62
 PHASE = "alpha"  # Per-MINOR feature set: None, "alpha", "beta", "rc1", etc.
 
 # Project-level phase (independent of version phase)
 PROJECT_PHASE = ""  # "prealpha", "alpha", "beta", "stable", or ""
 
 # Auto-updated by git hooks - do not edit manually
-__version__ = "0.10.61-alpha_main_117-20261204-f9c78711"
+__version__ = "0.10.62-alpha_main_118-20261204-f8d2ed70"
 __app_name__ = "dazzlecmd-lib"
 
 

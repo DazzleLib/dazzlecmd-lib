@@ -48,7 +48,11 @@ dependencies = [
     # >=0.5.1: safedel's trash layout calls batch_layout.plan_batch (0.5.0),
     # relies on copy_tree_preserving_links keeping junctions (0.5.0), and on
     # the \\?\UNC\ normalizer fix (0.5.1).
-    "dazzle-filekit>=0.5.1",
+    # >=0.5.4 (0.10.62): settle, acknowledge and recovery's marks take
+    # locking.exclusive_lock (0.5.3), and cross-drive staging relies on
+    # copy_tree_preserving_links not crashing on an unreadable reparse point
+    # (0.5.4). No other 0.5.x was published to PyPI before 0.5.3.
+    "dazzle-filekit>=0.5.4",
     # The derived FQCN tree (fqcn_tree.py) is built on a NetworkX DiGraph
     # BEHIND the module's seam; the nx API subset consumed there is the
     # interface contract dazzle-graph-lib will implement (the swap is an

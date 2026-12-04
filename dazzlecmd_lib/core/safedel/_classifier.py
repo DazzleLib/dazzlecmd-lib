@@ -52,6 +52,16 @@ class FileType(Enum):
     UNKNOWN = "unknown"
 
 
+# The file types that are links, kept as links in the trash. One list
+# (0.10.62): it was written out six times, and the copy in _zones had drifted
+# to ("symlink", "junction"), values no manifest holds.
+LINK_FILE_TYPES = (
+    FileType.SYMLINK_FILE, FileType.SYMLINK_DIR,
+    FileType.JUNCTION, FileType.BROKEN_LINK,
+)
+LINK_FILE_TYPE_NAMES = tuple(t.value for t in LINK_FILE_TYPES)
+
+
 class DeleteMethod(Enum):
     """The OS-level delete operation to use."""
     UNLINK = "os.unlink"

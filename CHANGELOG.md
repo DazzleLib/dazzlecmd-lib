@@ -8,6 +8,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 
 This repository is the standalone home of the library, extracted from the dazzlecmd monorepo at v0.8.55 (2026-06-24). Commit history through 0.8.55 lives in the [dazzlecmd](https://github.com/DazzleTools/dazzlecmd) repository's git log (under `packages/dazzlecmd-lib/`); this CHANGELOG and all subsequent history continue here.
 
+## [0.10.62-alpha] - 2026-12-04
+
+### Fixed
+- **A folder delete no longer reports success with files left behind.** After a cross-drive copy into the trash, the original folder is removed; a file that could not be removed (held open by another program, say) was skipped silently and the step reported success, so only the after-check noticed, without naming the file. The failure is now reported with the file's name, and everything else that can be removed still is.
+- **Recovering a single read-only file across drives completes.** The file was put back, then removing the stored copy failed on its read-only flag, so recovery reported an error and a second attempt said the target already exists. This is the single-file case of the folder fix in 0.10.61.
+- **A delete that moves nothing no longer leaves an empty batch.** When every item failed (a copy-first copy that did not verify, for example), the batch folder stayed in the trash listing a delete that never happened. It is now removed, and the result names no batch.
+- **A batch removed while settle was starting is no longer recreated.** Settle lists batches before it takes the store's lock; a batch cleaned in between came back as a folder holding only a manifest. Settle now reports it as gone, and a manifest is never written into a batch folder that no longer exists.
+- **One failing batch no longer stops settle.** An unexpected error in one batch is reported as that batch's outcome (`error`), and the others are still settled.
+- **`clean` waits for settle.** Removing a batch now takes the store's lock for the step that unlists it, so it cannot land while settle is verifying or releasing that batch. If settle holds the lock past the wait, nothing is removed and the reason is printed.
+- **Copy-first is no longer turned off when free space cannot be checked.** An unreadable free-space figure was treated as a full drive; the copies are now made, with a warning that the space could not be checked.
+- **`clean`'s reminder to check a link's target now appears for symbolic links.** It tested for a file type no manifest records, so it only ever appeared for junctions.
+- **The settle ramp's start date and the default config file are written atomically,** so an interrupted write cannot leave an empty or half-written file.
+
+### Changed
+- **Requires `dazzle-filekit>=0.5.4`** (was `>=0.5.1`). Settle, `acknowledge` and recovery's marks use filekit's `exclusive_lock`, which first shipped in 0.5.3; 0.5.0 to 0.5.2 were never published to PyPI.
+- **safedel's internals have one home for each job:** two removal helpers (a folder, a file) that clear read-only flags; one module for a batch's manifest (its path, reading, writing, and changing it under the store's lock); one list of link file types; one SHA-256 helper, and each copied file is hashed once rather than twice; one byte formatter; one mapping between a trash entry (and a volume registry entry) and its saved form. No change to what is stored on disk beyond the order of keys in a manifest entry.
+
 ## [0.10.61-alpha] - 2026-12-04
 
 ### Fixed

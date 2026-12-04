@@ -252,10 +252,11 @@ def _copy_one_entry(entry, d_dir, rel, stack, links, index=None, skipped=None):
             skipped.append({"path": r_path, "why": kind.why_not_read})
         return None
     shutil.copy2(s_path, d_path)
-    if _sha256(s_path) != _sha256(d_path):
+    digest = _sha256(d_path)
+    if _sha256(s_path) != digest:
         raise OSError("copy differs from the original")
     if index is not None:
-        index[r_path] = _index_entry(d_path, st)
+        index[r_path] = _index_entry(digest, st)
     return st
 
 
@@ -289,10 +290,12 @@ def copy_first(path: str, dest: str, is_dir: bool) -> Dict[str, Any]:
             files, total, links = _copy_tree(path, dest, index, not_copied)
         else:
             shutil.copy2(path, dest)
-            if _sha256(path) != _sha256(dest):
+            digest = _sha256(dest)
+            if _sha256(path) != digest:
                 raise OSError("copy differs from the original: %s" % path)
-            files, total = 1, os.lstat(path).st_size
-            index[""] = _index_entry(dest, os.lstat(path))
+            st = os.lstat(path)
+            files, total = 1, st.st_size
+            index[""] = _index_entry(digest, st)
     except Exception as exc:
         leftover = _discard(dest)
         note = ("" if leftover is None else
@@ -314,21 +317,12 @@ def copy_first(path: str, dest: str, is_dir: bool) -> Dict[str, Any]:
     return record
 
 
-def _index_entry(path: str, st) -> Dict[str, Any]:
+def _index_entry(digest: str, st) -> Dict[str, Any]:
     """One file's record: its SHA-256 (of the verified copy, equal to the
-    original), size, and the original's modified time in nanoseconds."""
-    return {"sha256": _sha256(path), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
-
-
-def _make_writable_and_retry(func, target, exc):
-    """rmtree error handler: clear the read-only flag and try once more. A
-    copy keeps the read-only flag (shutil.copy2), and a copy of a git
-    repository has read-only object files."""
-    try:
-        os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
-    except OSError:
-        raise exc if isinstance(exc, BaseException) else exc[1]
-    func(target)
+    original), size, and the original's modified time in nanoseconds.
+    0.10.62: takes the digest already computed for verification; the copy
+    was hashed a second time here."""
+    return {"sha256": digest, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
 
 
 def _discard(dest: str) -> Optional[str]:
@@ -339,23 +333,9 @@ def _discard(dest: str) -> Optional[str]:
     Until 0.10.51 this was a plain rmtree whose errors were swallowed, so a
     read-only file in the partial copy stopped the cleanup silently and the
     partial copy stayed in the trash (found by the 2026-11-20 tester sweep).
+    0.10.62: the same function as staging's partial-copy cleanup, so it now
+    is that function (a copy keeps the read-only flag; shutil.copy2).
     """
-    try:
-        st = os.lstat(dest)
-    except OSError:
-        return None
-    try:
-        if stat.S_ISDIR(st.st_mode) and not _is_link(st):
-            if sys.version_info >= (3, 12):
-                shutil.rmtree(dest, onexc=_make_writable_and_retry)
-            else:
-                shutil.rmtree(dest, onerror=_make_writable_and_retry)
-        else:
-            try:
-                os.unlink(dest)
-            except PermissionError:
-                os.chmod(dest, stat.S_IWRITE | stat.S_IREAD)
-                os.unlink(dest)
-    except OSError:
-        return dest if os.path.lexists(dest) else None
-    return None
+    from ._platform import _discard_partial_copy
+    _discard_partial_copy(dest)
+    return dest if os.path.lexists(dest) else None

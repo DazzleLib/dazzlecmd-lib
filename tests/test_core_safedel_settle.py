@@ -317,7 +317,8 @@ def test_an_older_record_without_an_index_falls_back_to_the_copy(tmp_path):
 
 def test_low_free_space_skips_the_copies_and_names_the_drive(tmp_path, monkeypatch):
     from dazzlecmd_lib.core.safedel import _store
-    monkeypatch.setattr(_store, "check_disk_space", lambda probe, need: "low" if need > 0 else None)
+    monkeypatch.setattr(_store, "disk_space_state",
+                        lambda probe, need: ("short", "low") if need > 0 else ("ok", None))
     store = _store_mod = _store.TrashStore(store_path=str(tmp_path / "trash"), registry_path=str(tmp_path / "r.json"))
     f = _write(tmp_path / "src" / "a.txt", b"A")
     r = store.trash([str(f)], copy_first=True)

@@ -23,7 +23,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 # Drive detection via dazzlelib packages
 from dazzle_filekit.utils.disk import get_disk_usage
@@ -72,6 +72,29 @@ class VolumeTrashInfo:
     last_seen: str              # ISO timestamp
     entry_count: int = 0
     is_reachable: bool = True
+
+    # 0.10.62: one mapping for save and load (the field list was written out
+    # twice). The registry is keyed by serial, so the serial is not stored in
+    # the entry itself.
+    _LOAD_FALLBACKS = {"volume_name": None, "mount_point": "", "trash_path": "", "last_seen": ""}
+
+    def to_dict(self) -> Dict[str, Any]:
+        import dataclasses
+        return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)
+                if f.name != "volume_serial"}
+
+    @classmethod
+    def from_dict(cls, serial: str, d: Dict[str, Any]) -> "VolumeTrashInfo":
+        import dataclasses
+        kwargs: Dict[str, Any] = {"volume_serial": serial}
+        for f in dataclasses.fields(cls):
+            if f.name == "volume_serial":
+                continue
+            if f.name in d:
+                kwargs[f.name] = d[f.name]
+            elif f.name in cls._LOAD_FALLBACKS:
+                kwargs[f.name] = cls._LOAD_FALLBACKS[f.name]
+        return cls(**kwargs)
 
 
 # -- Volume Detection --
@@ -363,18 +386,8 @@ def load_registry(registry_path: Optional[str] = None) -> Dict[str, VolumeTrashI
     try:
         with open(registry_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return {
-            serial: VolumeTrashInfo(
-                volume_serial=serial,
-                volume_name=entry.get("volume_name"),
-                mount_point=entry.get("mount_point", ""),
-                trash_path=entry.get("trash_path", ""),
-                last_seen=entry.get("last_seen", ""),
-                entry_count=entry.get("entry_count", 0),
-                is_reachable=entry.get("is_reachable", True),
-            )
-            for serial, entry in data.items()
-        }
+        return {serial: VolumeTrashInfo.from_dict(serial, entry)
+                for serial, entry in data.items()}
     except (json.JSONDecodeError, OSError):
         return {}
 
@@ -389,17 +402,7 @@ def save_registry(
     if registry_path is None:
         registry_path = get_registry_path()
 
-    data = {
-        serial: {
-            "volume_name": info.volume_name,
-            "mount_point": info.mount_point,
-            "trash_path": info.trash_path,
-            "last_seen": info.last_seen,
-            "entry_count": info.entry_count,
-            "is_reachable": info.is_reachable,
-        }
-        for serial, info in registry.items()
-    }
+    data = {serial: info.to_dict() for serial, info in registry.items()}
 
     atomic_write_json(registry_path, data, indent=2)
 

@@ -18,7 +18,6 @@ dazzle_filekit.metadata; the layout from dazzle_filekit.batch_layout.
 """
 
 import datetime
-import json
 import os
 import sys
 from dataclasses import dataclass, field
@@ -36,6 +35,7 @@ from ._platform import (
     _stage_item,
     safe_delete,
     check_disk_space,
+    disk_space_state,
     calculate_size,
     is_same_device,
     detect_alternate_streams,
@@ -64,15 +64,27 @@ from ._copyfirst import (
 from ._junctions import links_pointing_at
 from ._scopes import DELETE_THROUGH_JUNCTION, DELETE_THROUGH_SYMLINK
 
-_LINK_TYPES = (
-    FileType.SYMLINK_FILE, FileType.SYMLINK_DIR,
-    FileType.JUNCTION, FileType.BROKEN_LINK,
-)
+from ._classifier import LINK_FILE_TYPES as _LINK_TYPES
+from . import _manifest  # 0.10.62: batch layout names and manifest I/O
 _SYMLINK_TYPES = (FileType.SYMLINK_FILE, FileType.SYMLINK_DIR)
 
 # How items are arranged under a batch's content/ folder. Written to every
 # manifest from 0.10.39; a manifest without the field is a flat batch.
 CONTENT_LAYOUT = "common-base-v1"
+
+
+def _holds_nothing(batch_path: str) -> bool:
+    """True when a batch folder holds only its manifest and empty folders:
+    no file, and no link of any kind (a link inside is never walked into or
+    treated as empty). Used to drop a batch from a run that moved nothing."""
+    for root, dirs, files in os.walk(batch_path):
+        for d in dirs:
+            p = os.path.join(root, d)
+            if os.path.islink(p) or getattr(os.lstat(p), "st_file_attributes", 0) & 0x400:
+                return False
+        if any(not (root == batch_path and f == _manifest.MANIFEST_NAME) for f in files):
+            return False
+    return True
 
 
 def _name_key(name: str) -> str:
@@ -191,6 +203,30 @@ class TrashEntry:
     # set by recovery, read by list and by a later recover. None otherwise.
     recovered_at: Optional[str] = None
     recovered_to: Optional[str] = None
+
+    # 0.10.62: one mapping for save and load. The field list was written out
+    # twice by hand, and a field added to one side only was lost on the next
+    # re-save (0.10.55: the recovery marks).
+    _LOAD_FALLBACKS = {"original_path": "", "original_name": "", "file_type": "unknown"}
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Every field, for the manifest."""
+        import dataclasses
+        return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "TrashEntry":
+        """An entry from a manifest dict. Keys it does not know are ignored;
+        a missing key takes the field's default (or a fallback for the three
+        fields that have none), so manifests from older versions load."""
+        import dataclasses
+        kwargs = {}
+        for f in dataclasses.fields(cls):
+            if f.name in d:
+                kwargs[f.name] = d[f.name]
+            elif f.name in cls._LOAD_FALLBACKS:
+                kwargs[f.name] = cls._LOAD_FALLBACKS[f.name]
+        return cls(**kwargs)
 
 
 @dataclass
@@ -335,6 +371,10 @@ class TrashStore:
                  junction_registry_path: Optional[str] = None):
         self.store_path = store_path or get_trash_dir()
         self.last_remove_leftover: Optional[str] = None
+        # 0.10.62: why the last remove_folder removed nothing, when it was the
+        # store's lock (settle holding it).
+        self.last_remove_error: Optional[str] = None
+        self.lock_timeout: float = 10.0
         self.registry_path = registry_path  # None = global default
         # The junction registry (links recorded by the tools that create
         # them). With an explicit registry_path -- test isolation -- nothing
@@ -675,15 +715,21 @@ class TrashStore:
         # is short of space for the copies, they are skipped -- copies must not
         # use up what is left -- and the items still move.
         move_bytes = total_size if cross_device else 0
-        if plan.copy_first_bytes and check_disk_space(
-                store_probe, move_bytes + plan.copy_first_bytes):
+        drive = os.path.splitdrive(store_probe)[0] or store_probe
+        state, why = (disk_space_state(store_probe, move_bytes + plan.copy_first_bytes)
+                      if plan.copy_first_bytes else ("ok", None))
+        if state == "short":
             for item in plan.items:
                 item.copy_first = False
             plan.copy_first_bytes = 0
-            drive = os.path.splitdrive(store_probe)[0] or store_probe
             plan.warnings.append(
                 f"copy-first skipped: {drive} is short of space for the extra "
                 f"copies; the items are moved into the trash without them")
+        elif state == "unknown":
+            # 0.10.62: an unreadable free-space figure is not a full drive.
+            plan.warnings.append(
+                f"could not check free space on {drive} ({why}); "
+                f"the copy-first copies are made anyway")
         if move_bytes:
             space_warning = check_disk_space(store_probe, move_bytes)
             if space_warning:
@@ -797,9 +843,9 @@ class TrashStore:
 
         folder_name = claim_unique_folder(plan.store_path)
         folder_path = os.path.join(plan.store_path, folder_name)
-        content_dir = os.path.join(folder_path, "content")
+        content_dir = os.path.join(folder_path, _manifest.CONTENT_DIR)
         os.makedirs(content_dir, exist_ok=True)
-        manifest_path = os.path.join(folder_path, "manifest.json")
+        manifest_path = _manifest.manifest_path(folder_path)
 
         entries: List[TrashEntry] = []
         staging_results: List[StagingResult] = []
@@ -838,7 +884,7 @@ class TrashStore:
 
             copy_dest = None
             if item.copy_first and item.staged_name:
-                copy_dest = under(os.path.join(folder_path, "copy-first"),
+                copy_dest = under(os.path.join(folder_path, _manifest.COPY_DIR),
                                   item.staged_name)
                 try:
                     record = _make_copy_first(item.path, copy_dest, c.is_dir)
@@ -934,7 +980,18 @@ class TrashStore:
             save("staging")
 
         post = self._check_postconditions(plan, staged, folder_path)
-        save("complete")
+        if not staged and _holds_nothing(folder_path):
+            # 0.10.62: nothing moved (every item failed, e.g. in copy-first),
+            # so the batch would only list a delete that never happened. It
+            # was left behind as an empty batch (seen 2026-11-22).
+            from ._platform import remove_tree_clearing_readonly
+            try:
+                remove_tree_clearing_readonly(folder_path)
+                folder_name = folder_path = ""
+            except OSError:
+                save("complete")
+        else:
+            save("complete")
 
         return TrashResult(
             success=not errors and not post,
@@ -971,7 +1028,7 @@ class TrashStore:
                     f"{item.path} still exists (it was not removed, or "
                     f"something re-created it)")
             if item.action == "rename" and item.staged_name:
-                where = os.path.join(folder_path, "content",
+                where = os.path.join(folder_path, _manifest.CONTENT_DIR,
                                      *item.staged_name.split("/"))
                 if not os.path.lexists(where):
                     failures.append(
@@ -1057,6 +1114,7 @@ class TrashStore:
         Callers that hold a ``TrashFolder`` must pass its path.
         """
         self.last_remove_leftover = None
+        self.last_remove_error = None
         if folder_path is not None:
             if os.path.basename(folder_path.rstrip("\\/")) != folder_name:
                 return False
@@ -1094,27 +1152,26 @@ class TrashStore:
         (Python 3.8+ on Windows) junctions, and a spent batch's ``content/`` is
         empty before this is called.
         """
-        import shutil as _shutil
-        import stat as _stat
+        from ._platform import remove_tree_clearing_readonly
+        from . import _manifest
+        from dazzle_filekit.locking import LockTimeoutError
         parent, name = os.path.split(path.rstrip("\\/"))
         doomed = os.path.join(parent, "%s%s__%d" % (self.REMOVING_PREFIX, name, os.getpid()))
+        # 0.10.62: the rename that unlists the batch happens under the store's
+        # lock, so it cannot land while settle is verifying or releasing that
+        # batch. The removal after it needs no lock: the folder is no longer
+        # a batch.
         try:
-            os.rename(path, doomed)
+            with _manifest.store_lock(parent, timeout=self.lock_timeout):
+                os.rename(path, doomed)
+        except LockTimeoutError:
+            self.last_remove_error = ("the store is being settled right now; "
+                                      "nothing was removed, try again shortly")
+            return False
         except OSError:
             return False
-
-        def _make_writable_and_retry(func, target, _exc):
-            try:
-                os.chmod(target, _stat.S_IWRITE | _stat.S_IREAD)
-            except OSError:
-                raise _exc if isinstance(_exc, BaseException) else _exc[1]
-            func(target)
-
         try:
-            if sys.version_info >= (3, 12):
-                _shutil.rmtree(doomed, onexc=_make_writable_and_retry)
-            else:
-                _shutil.rmtree(doomed, onerror=_make_writable_and_retry)
+            remove_tree_clearing_readonly(doomed)     # 0.10.62: the shared remover
             return True
         except OSError:
             self.last_remove_leftover = doomed
@@ -1127,7 +1184,7 @@ class TrashStore:
         not count. Used before a batch folder is removed after recovery: a
         folder that still holds content is never removed as "recovered"."""
         left: List[str] = []
-        content = os.path.join(folder.folder_path, "content")
+        content = os.path.join(folder.folder_path, _manifest.CONTENT_DIR)
         stack = [content]
         while stack:
             current = stack.pop()
@@ -1237,41 +1294,23 @@ class TrashStore:
         }
 
     def _entry_to_dict(self, entry: TrashEntry) -> Dict[str, Any]:
-        """Convert a TrashEntry to a JSON-serializable dict."""
-        return {
-            "original_path": entry.original_path,
-            "original_path_alt": entry.original_path_alt,
-            "original_name": entry.original_name,
-            "file_type": entry.file_type,
-            "link_target": entry.link_target,
-            "link_broken": entry.link_broken,
-            "link_count": entry.link_count,
-            "is_dir": entry.is_dir,
-            "content_preserved": entry.content_preserved,
-            "content_path": entry.content_path,
-            "delete_method": entry.delete_method,
-            "stat": entry.stat,
-            "metadata": entry.metadata,
-            "warnings": entry.warnings,
-            "copy_first": entry.copy_first,
-            "staged_size": entry.staged_size,
-            # 0.10.55: written back too, or a re-save erased the recovery
-            # marks the reader (_load_folder) restores.
-            "recovered_at": entry.recovered_at,
-            "recovered_to": entry.recovered_to,
-        }
+        """Convert a TrashEntry to a JSON-serializable dict (every field,
+        including the 0.10.55 recovery marks; see TrashEntry.to_dict)."""
+        return entry.to_dict()
 
     def _save_manifest(
         self, manifest: Dict[str, Any], path: str
     ) -> None:
-        """Save manifest atomically via dazzle_filekit.operations.atomic_write_json."""
-        from dazzle_filekit.operations import atomic_write_json
-        atomic_write_json(path, manifest, indent=2, default=str)
+        """Save the manifest at ``path`` (``<batch>/manifest.json``) through
+        the manifest module: atomic, and never into a missing batch."""
+        from . import _manifest
+        _manifest.write(os.path.dirname(path), manifest)
 
     def _load_trash_folder(self, folder_name: str, store_path: Optional[str] = None) -> Optional[TrashFolder]:
         """Load a TrashFolder from disk."""
+        from . import _manifest
         folder_path = os.path.join(store_path or self.store_path, folder_name)
-        manifest_path = os.path.join(folder_path, "manifest.json")
+        manifest_path = _manifest.manifest_path(folder_path)
 
         if not os.path.isdir(folder_path):
             return None
@@ -1288,32 +1327,9 @@ class TrashStore:
             manifest_error = "missing"
         else:
             try:
-                with open(manifest_path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if not isinstance(loaded, dict):
-                    raise ValueError("manifest is not a JSON object")
-                manifest = loaded
+                manifest = _manifest.read(folder_path)
                 for e_dict in manifest.get("entries", []):
-                    entries.append(TrashEntry(
-                        original_path=e_dict.get("original_path", ""),
-                        original_path_alt=e_dict.get("original_path_alt"),
-                        original_name=e_dict.get("original_name", ""),
-                        file_type=e_dict.get("file_type", "unknown"),
-                        link_target=e_dict.get("link_target"),
-                        link_broken=e_dict.get("link_broken", False),
-                        link_count=e_dict.get("link_count", 1),
-                        is_dir=e_dict.get("is_dir", False),
-                        content_preserved=e_dict.get("content_preserved", True),
-                        content_path=e_dict.get("content_path"),
-                        delete_method=e_dict.get("delete_method", ""),
-                        stat=e_dict.get("stat"),
-                        metadata=e_dict.get("metadata"),
-                        warnings=e_dict.get("warnings", []),
-                        copy_first=e_dict.get("copy_first"),
-                        staged_size=e_dict.get("staged_size"),
-                        recovered_at=e_dict.get("recovered_at"),
-                        recovered_to=e_dict.get("recovered_to"),
-                    ))
+                    entries.append(TrashEntry.from_dict(e_dict))
             except (ValueError, OSError, AttributeError, TypeError) as exc:
                 # json.JSONDecodeError is a ValueError. An unreadable
                 # manifest is reported, never silently turned into "this
